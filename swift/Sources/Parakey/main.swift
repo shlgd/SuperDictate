@@ -19908,6 +19908,12 @@ private enum ParakeySelfTest {
         }
         guard arguments.count == 2 else { return fail("usage") }
 
+        // These tests create NSStatusItems before normal app startup. On macOS 15
+        // AppKit needs a WindowServer connection before the first status item.
+        if ["all", "single-process", "startup-transitions"].contains(arguments[1]) {
+            MainActor.assumeIsolated { _ = NSApplication.shared }
+        }
+
         switch arguments[1] {
         case "architecture":
             return runSuite("architecture", ArchitectureChecks.run)
