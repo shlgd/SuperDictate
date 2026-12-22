@@ -8,7 +8,6 @@ AGENT_LABEL="com.local.superdictate.agent"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/superdictate-local-install.XXXXXX")"
 STAGED_APP="$WORK_DIR/SuperDictate.app"
 INCOMING="/Applications/.SuperDictate.incoming.$$"
-BACKUP="/Applications/.SuperDictate.previous.$$"
 
 cleanup() {
     rm -rf "$WORK_DIR" "$INCOMING"
@@ -59,23 +58,50 @@ if [[ -d "$APP_PATH" ]]; then
     }
 fi
 
-uid="$(id -u)"
-launchctl bootout "gui/$uid/$AGENT_LABEL" >/dev/null 2>&1 || true
-pkill -f '/Applications/SuperDictate.app/Contents/MacOS/SuperDictate' >/dev/null 2>&1 || true
-
 ditto "$STAGED_APP" "$INCOMING"
 codesign --verify --deep --strict "$INCOMING"
 
+# Prepare the swap before stopping the agent. Two successive mv calls would
+# briefly remove the installed bundle and leave it missing on interruption.
 if [[ -e "$APP_PATH" ]]; then
-    mv "$APP_PATH" "$BACKUP"
+    xcrun clang -x c -o "$WORK_DIR/swap" - <<'C'
+#include <stdio.h>
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    if (renamex_np(argv[1], argv[2], RENAME_SWAP) == 0) return 0;
+    perror("SuperDictate bundle swap");
+    return 1;
+}
+C
 fi
-if ! mv "$INCOMING" "$APP_PATH"; then
-    if [[ -e "$BACKUP" ]]; then
-        mv "$BACKUP" "$APP_PATH"
+
+uid="$(id -u)"
+status_file="$HOME/Library/Application Support/SuperDictate/AgentStatus.json"
+agent_is_dictating() {
+    local pid
+    [[ -f "$status_file" ]] || return 1
+    pid="$(plutil -extract pid raw -o - "$status_file" 2>/dev/null)" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+    [[ "$(plutil -extract isRecording raw -o - "$status_file" 2>/dev/null)" == true ||
+       "$(plutil -extract isTranscribing raw -o - "$status_file" 2>/dev/null)" == true ]]
+}
+if agent_is_dictating; then
+    printf 'SuperDictate: waiting for the active dictation to finish.\n'
+    while agent_is_dictating; do sleep 1; done
+fi
+launchctl bootout "gui/$uid/$AGENT_LABEL" >/dev/null 2>&1 || true
+pkill -f '/Applications/SuperDictate.app/Contents/MacOS/SuperDictate' >/dev/null 2>&1 || true
+if [[ -x "$WORK_DIR/swap" ]]; then
+    if ! "$WORK_DIR/swap" "$INCOMING" "$APP_PATH"; then
+        launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/$AGENT_LABEL.plist" >/dev/null 2>&1 || true
+        launchctl kickstart -k "gui/$uid/$AGENT_LABEL" || true
+        exit 1
     fi
-    exit 1
+else
+    mv "$INCOMING" "$APP_PATH"
 fi
-rm -rf "$BACKUP"
+
+"$APP_PATH/Contents/MacOS/SuperDictate" --configure-agent
 
 launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/$AGENT_LABEL.plist" >/dev/null 2>&1 || true
 launchctl kickstart -k "gui/$uid/$AGENT_LABEL"

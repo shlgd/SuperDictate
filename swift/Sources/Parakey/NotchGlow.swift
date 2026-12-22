@@ -42,19 +42,27 @@ struct NotchGlowPalette: Codable, Equatable {
 struct NotchHUDGeometry: Equatable {
     let frame: NSRect
     let cameraSize: NSSize
+    var capsuleTopInset: CGFloat = 0
+    var hasCameraCutout = true
 
     @MainActor
     static var current: NotchHUDGeometry? {
-        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }),
-              let left = screen.auxiliaryTopLeftArea,
-              let right = screen.auxiliaryTopRightArea else { return nil }
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return nil }
+        return on(screen)
+    }
+
+    @MainActor
+    static func on(_ screen: NSScreen) -> NotchHUDGeometry? {
         guard AuroraRenderer.shared != nil else { return nil }
         return make(screenFrame: screen.frame, topInset: screen.safeAreaInsets.top,
-                    leftArea: left, rightArea: right)
+                    leftArea: screen.auxiliaryTopLeftArea, rightArea: screen.auxiliaryTopRightArea)
     }
 
     static func make(screenFrame: NSRect, topInset: CGFloat,
                      leftArea: NSRect?, rightArea: NSRect?) -> NotchHUDGeometry? {
+        if topInset <= 0 {
+            return topEdge(screenFrame: screenFrame)
+        }
         guard let left = leftArea, let right = rightArea else { return nil }
         let cameraWidth = right.minX - left.maxX
         let cameraHeight = topInset
@@ -68,6 +76,29 @@ struct NotchHUDGeometry: Equatable {
             cameraSize: NSSize(width: cameraWidth, height: cameraHeight)
         )
     }
+
+    static func topEdge(screenFrame: NSRect) -> NotchHUDGeometry {
+        let body = NSSize(width: min(180, max(96, screenFrame.width - 96)), height: 24)
+        let size = NSSize(width: body.width + 568, height: body.height + 84)
+        return NotchHUDGeometry(
+            frame: NSRect(x: screenFrame.midX - size.width / 2,
+                          y: screenFrame.maxY - size.height,
+                          width: size.width, height: size.height),
+            cameraSize: body, hasCameraCutout: false
+        )
+    }
+
+    static func topCapsule(screenFrame: NSRect, menuBarHeight: CGFloat = 24) -> NotchHUDGeometry {
+        let body = NSSize(width: min(180, max(96, screenFrame.width - 96)), height: 20)
+        let top = max(44, menuBarHeight + 20)
+        let size = NSSize(width: body.width + 568, height: top + body.height + 84)
+        return NotchHUDGeometry(
+            frame: NSRect(x: screenFrame.midX - size.width / 2,
+                          y: screenFrame.maxY - size.height,
+                          width: size.width, height: size.height),
+            cameraSize: body, capsuleTopInset: top, hasCameraCutout: false
+        )
+    }
 }
 
 private struct RecordingLiquidMotion {
@@ -76,6 +107,7 @@ private struct RecordingLiquidMotion {
     private var elapsed: Float = 0
     private var interval: Float = 1 / 0.9
     private var peak: Float = 0
+    private(set) var meanRadius: Float = 0.5
     private(set) var samplesA = simd_float4x4(columns: (SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5)))
     private(set) var samplesB = simd_float4x4(columns: (SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5)))
 
@@ -158,6 +190,7 @@ private struct RecordingLiquidMotion {
             }
         }
         let mean = samples.reduce(0, +) / 32
+        meanRadius = mean
         var broad = [Float](repeating: mean, count: 32)
         for harmonic in 1...2 {
             var cosine: Float = 0
@@ -198,6 +231,9 @@ private struct AuroraParameters {
     var outerShapeB = simd_float4x4(columns: (SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5)))
     var colorMotion = SIMD4<Float>.zero
     var layerVoice = SIMD4<Float>.zero
+    var coreShapeA = simd_float4x4(columns: (SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5)))
+    var coreShapeB = simd_float4x4(columns: (SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5), SIMD4(repeating: 0.5)))
+    var shapeMeans = SIMD4<Float>(0.46, 0.46, 0.46, 0)
 }
 
 @MainActor
@@ -246,7 +282,8 @@ private final class AuroraRenderer {
         return true
     }
 
-    func snapshot(_ parameters: AuroraParameters, scale: CGFloat) -> NSBitmapImageRep? {
+    func snapshot(_ parameters: AuroraParameters, scale: CGFloat,
+                  transparentBackground: Bool = false) -> NSBitmapImageRep? {
         let width = Int(CGFloat(parameters.canvas.x) * scale)
         let height = Int(CGFloat(parameters.canvas.y) * scale)
         guard width > 0, height > 0 else { return nil }
@@ -261,9 +298,10 @@ private final class AuroraRenderer {
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.18, 0.18, 0.18, 1)
+        pass.colorAttachments[0].clearColor = transparentBackground
+            ? MTLClearColorMake(0, 0, 0, 0) : MTLClearColorMake(0.18, 0.18, 0.18, 1)
         var parameters = parameters
-        parameters.output.x = 1
+        parameters.output.x = transparentBackground ? 0 : 1
         guard encode(parameters, pass: pass, command: command) else { return nil }
         command.commit()
         command.waitUntilCompleted()
@@ -293,14 +331,18 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
     var palette: NotchGlowPalette = .standard
     private(set) var isActive = false
     private var cameraSize = NSSize.zero
+    private var capsuleTopInset: CGFloat = 0
+    private var hasCameraCutout = true
     private var currentMode: RecordingHUDMode = .recording
     private var targetLevel: Float = 0
     private var voice: Float = 0
     private var innerMotion = RecordingLiquidMotion()
     private var outerMotion = RecordingLiquidMotion()
+    private var coreMotion = RecordingLiquidMotion()
     private var voiceBody: Float = 0
     private var innerVoiceResponse: Float = 0
     private var outerVoiceResponse: Float = 0
+    private var coreVoiceResponse: Float = 0
     private var voiceAccent: Float = 0
     private var processing: Float = 0
     private var processingAge: Float = -1
@@ -308,6 +350,7 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
     private var phase: Float = 0
     private var motionPhase: Float = 0
     private var innerColorPhase: Float = 0.37
+    private var coreColorPhase: Float = 0.61
     private var entrance = SIMD4<Float>(Float(NotchGlowHostView.arrivalDuration), 3, 2.2, 1.6)
     private var burstAge: Float = -1
     private var introAge: Float = -1
@@ -413,7 +456,8 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
 
     private var backdropRegion: NSRect {
         NSRect(x: floor((bounds.width-cameraSize.width)*0.5-48), y: 0,
-               width: ceil(cameraSize.width+96), height: ceil(cameraSize.height+58)).intersection(bounds)
+               width: ceil(cameraSize.width+96),
+               height: ceil(capsuleTopInset+cameraSize.height+58)).intersection(bounds)
     }
 
     private func positionBackdrop() {
@@ -463,6 +507,8 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
         }
         if mode != .transcribing { processingAge = -1 }
         cameraSize = geometry.cameraSize
+        capsuleTopInset = geometry.capsuleTopInset
+        hasCameraCutout = geometry.hasCameraCutout
         currentMode = mode
         targetLevel = level.isFinite ? max(0, min(1, level)) : 0
         self.reveal = max(0, min(1, reveal))
@@ -485,11 +531,13 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
         voiceBody = 0
         innerVoiceResponse = 0
         outerVoiceResponse = 0
+        coreVoiceResponse = 0
     }
 
     private func varyEntrance() {
         phase = Float.random(in: 0..<120)
         innerColorPhase = (phase * 0.085 + Float.random(in: 0.18...0.82)).truncatingRemainder(dividingBy: 1)
+        coreColorPhase = (phase * 0.085 + Float.random(in: 0.18...0.82)).truncatingRemainder(dividingBy: 1)
         motionPhase = Float.random(in: 0..<80)
         entrance = SIMD4(Float(Self.arrivalDuration),
                          Float.random(in: 2.6...3.5),
@@ -515,12 +563,15 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
                 voiceBody = voice
                 let innerResponseTime: Float = target > innerVoiceResponse ? 0.075 : 0.14
                 let outerResponseTime: Float = target > outerVoiceResponse ? 0.14 : 0.23
+                let coreResponseTime: Float = target > coreVoiceResponse ? 0.105 : 0.17
                 innerVoiceResponse += (target-innerVoiceResponse) * (1-exp(-dt/innerResponseTime))
                 outerVoiceResponse += (target-outerVoiceResponse) * (1-exp(-dt/outerResponseTime))
+                coreVoiceResponse += (target-coreVoiceResponse) * (1-exp(-dt/coreResponseTime))
             }
             voiceAccent = 0
             let innerDrive = (1-exp(-2.2*innerVoiceResponse))/(1-exp(Float(-2.2)))
             let outerDrive = (1-exp(-2.2*outerVoiceResponse))/(1-exp(Float(-2.2)))
+            let coreDrive = (1-exp(-2.2*coreVoiceResponse))/(1-exp(Float(-2.2)))
             let continuesVoiceMotion = currentMode == .recording || currentMode == .transcribing
             let innerMorphLevel: Float = continuesVoiceMotion ? innerDrive : 0.3
             let outerMorphLevel: Float = continuesVoiceMotion ? outerDrive : 0.3
@@ -531,6 +582,11 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
                                     amplitude: continuesVoiceMotion ? 1+0.45*innerDrive : 1)
                 outerMotion.advance(dt * outerTempo, level: outerMorphLevel,
                                     amplitude: continuesVoiceMotion ? 1+0.25*outerDrive : 1)
+                if !hasCameraCutout, capsuleTopInset == 0 {
+                    let coreTempo: Float = 0.97 + 0.09 * sin(motionPhase * 0.19 + 2.8)
+                    coreMotion.advance(dt * coreTempo, level: continuesVoiceMotion ? coreDrive : 0.3,
+                                       amplitude: continuesVoiceMotion ? 1+0.35*coreDrive : 1)
+                }
             }
             let busy: Float = currentMode == .transcribing ? 1 : 0
             processing += (busy - processing) * (1 - exp(-dt / 0.035))
@@ -539,6 +595,8 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
         phase += dt * (1 + voiceBody * 1.6)
         let innerColorRate: Float = 0.077 + 0.011 * sin(motionPhase * 0.21 + 1.3)
         innerColorPhase = (innerColorPhase + dt * innerColorRate * (1 + voiceBody * 1.45)).truncatingRemainder(dividingBy: 1)
+        let coreColorRate: Float = 0.091 + 0.012 * sin(motionPhase * 0.27 + 2.2)
+        coreColorPhase = (coreColorPhase + dt * coreColorRate * (1 + coreVoiceResponse * 1.40)).truncatingRemainder(dividingBy: 1)
         motionPhase += dt * (0.72 + voiceBody * 1.0 + voiceAccent * 0.25)
         if outroAge >= 0 { outroAge += dt }
         if burstAge >= 0 { burstAge += dt }
@@ -560,8 +618,10 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
                                          Float(colors[3].blue), palette == .standard ? 1 : 0),
                          innerShapeA: innerMotion.samplesA, innerShapeB: innerMotion.samplesB,
                          outerShapeA: outerMotion.samplesA, outerShapeB: outerMotion.samplesB,
-                         colorMotion: SIMD4(innerColorPhase, 0, 0, 0),
-                         layerVoice: SIMD4(innerVoiceResponse, outerVoiceResponse, 0, 1))
+                         colorMotion: SIMD4(innerColorPhase, Float(capsuleTopInset), hasCameraCutout ? 1 : 0, coreColorPhase),
+                         layerVoice: SIMD4(innerVoiceResponse, outerVoiceResponse, coreVoiceResponse, 1),
+                         coreShapeA: coreMotion.samplesA, coreShapeB: coreMotion.samplesB,
+                         shapeMeans: SIMD4(innerMotion.meanRadius, outerMotion.meanRadius, coreMotion.meanRadius, 0))
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -708,6 +768,7 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
         prepareVoiceForAppearance()
         phase = colorPhase
         innerColorPhase = (colorPhase * 0.085 + 0.37).truncatingRemainder(dividingBy: 1)
+        coreColorPhase = (colorPhase * 0.085 + 0.61).truncatingRemainder(dividingBy: 1)
         motionPhase = colorPhase * 0.73
         entrance = appearance
         processingAge = mode == .transcribing ? 0 : -1
@@ -718,14 +779,60 @@ final class NotchGlowHostView: MTKView, MTKViewDelegate {
         if reveal < 1 { outroAge = Float(1 - reveal) * Float(Self.departureDuration) }
     }
 
-    func advancePreview(deltaTime: TimeInterval, level: Float) {
+    func advancePreview(deltaTime: TimeInterval, level: Float,
+                        mode: RecordingHUDMode? = nil, departing: Bool = false) {
+        if let mode, mode != currentMode {
+            currentMode = mode
+            processingAge = mode == .transcribing ? 0 : -1
+        }
+        if departing, outroAge < 0 { outroAge = 0 }
         targetLevel = level
         step(deltaTime: deltaTime)
     }
 
-    func snapshot(scale: CGFloat = 3) -> NSBitmapImageRep? {
-        renderer?.snapshot(parameters, scale: scale)
+    func snapshot(scale: CGFloat = 3, transparentBackground: Bool = false) -> NSBitmapImageRep? {
+        renderer?.snapshot(parameters, scale: scale, transparentBackground: transparentBackground)
     }
+}
+
+@MainActor
+func exportTopCapsulePreview(to directory: URL, fromTopEdge: Bool = false) throws {
+    let screenFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let geometry = fromTopEdge ? NotchHUDGeometry.topEdge(screenFrame: screenFrame)
+        : NotchHUDGeometry.topCapsule(screenFrame: screenFrame)
+    let fps = 30
+    let count = 133
+    for speaking in [false, true] {
+        let folder = directory.appendingPathComponent(speaking ? "speech" : "quiet", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let view = NotchGlowHostView()
+        view.frame = NSRect(origin: .zero, size: geometry.frame.size)
+        view.preview(geometry: geometry, mode: .recording, level: 0, time: 0, colorPhase: 7)
+        for frame in 0..<count {
+            let time = Double(frame) / Double(fps)
+            if frame > 0 {
+                for sample in 0..<4 {
+                    let age = time - Double(3 - sample) / 120
+                    let speech = speaking && age >= 0.58 && age < 2.4
+                    let level = speech ? Float(0.38 + 0.22 * pow(sin(age * 7.5), 2)) : 0
+                    view.advancePreview(deltaTime: 1.0 / 120, level: level,
+                                        mode: age >= 2.4 ? .transcribing : .recording,
+                                        departing: age >= 3.8)
+                }
+            }
+            guard let png = view.snapshot(scale: 2, transparentBackground: true)?
+                .representation(using: .png, properties: [:]) else {
+                throw localSpeechError("Top capsule preview could not render")
+            }
+            try png.write(to: folder.appendingPathComponent(String(format: "%03d.png", frame)), options: .atomic)
+        }
+    }
+    let manifest: [String: Any] = ["fps": fps, "frames": count,
+                                   "width": geometry.frame.width, "height": geometry.frame.height,
+                                   "processingAt": 2.4, "closingAt": 3.8]
+    try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+        .write(to: directory.appendingPathComponent("frames.json"), options: .atomic)
+    print("TOP_CAPSULE_PREVIEW frames=\(count * 2) canvas=\(geometry.frame.size) transparent=true")
 }
 
 @MainActor
@@ -853,12 +960,55 @@ func exportNotchGlowPreview(to directory: URL) throws {
 
 #if DEBUG
 extension NotchGlowHostView {
+    static func testIndependentCoreMotion() throws {
+        let geometry = NotchHUDGeometry.topEdge(screenFrame: NSRect(x: 0, y: 0, width: 1920, height: 1080))
+        let view = NotchGlowHostView()
+        view.frame = NSRect(origin: .zero, size: geometry.frame.size)
+        view.preview(geometry: geometry, mode: .recording, level: 0, time: 0)
+        let before = view.coreMotion.samplesA.columns.0
+        view.advancePreview(deltaTime: 0.05, level: 0.55)
+        guard view.coreMotion.samplesA.columns.0 != before,
+              view.coreMotion.samplesA.columns.0 != view.innerMotion.samplesA.columns.0,
+              view.coreMotion.samplesA.columns.0 != view.outerMotion.samplesA.columns.0,
+              view.coreVoiceResponse > view.outerVoiceResponse,
+              view.coreVoiceResponse < view.innerVoiceResponse else {
+            throw localSpeechError("The third layer must advance its own shape and voice response")
+        }
+        view.preview(geometry: geometry, mode: .recording, level: 0.35, time: 1)
+        func render(_ parameters: AuroraParameters) throws -> Data {
+            guard let png = view.renderer?.snapshot(parameters, scale: 1, transparentBackground: true)?
+                .representation(using: .png, properties: [:]) else {
+                throw localSpeechError("Cannot render independent layer validation")
+            }
+            return png
+        }
+        var original = view.parameters
+        var changedShape = original
+        let flat = SIMD4<Float>(repeating: 0.49)
+        changedShape.coreShapeA = simd_float4x4(columns: (flat, flat, flat, flat))
+        changedShape.coreShapeB = changedShape.coreShapeA
+        var changedVoice = original
+        changedVoice.layerVoice.z = 0.9
+        let baseline = try render(original)
+        guard try render(changedShape) != baseline, try render(changedVoice) != baseline else {
+            throw localSpeechError("The rendered third layer must respond to its own shape and voice channels")
+        }
+        original.colorMotion.z = 1
+        changedShape.colorMotion.z = 1
+        changedVoice.colorMotion.z = 1
+        let physicalCutout = try render(original)
+        guard try render(changedShape) == physicalCutout, try render(changedVoice) == physicalCutout else {
+            throw localSpeechError("Third-layer channels must not alter the physical-notch visual")
+        }
+        print("NOTCH_CORE independent_generator=true independent_voice=true gpu_shape_and_voice=true physical_notch_unchanged=true")
+    }
+
     static func testStartupVoice(geometry: NotchHUDGeometry) throws {
         let view = NotchGlowHostView()
         view.frame = NSRect(origin: .zero, size: geometry.frame.size)
         view.preview(geometry: geometry, mode: .recording, level: 0, time: 0)
         func levels() -> [Float] {
-            [view.parameters.activity.x, view.parameters.layerVoice.x, view.parameters.layerVoice.y]
+            [view.parameters.activity.x, view.parameters.layerVoice.x, view.parameters.layerVoice.y, view.parameters.layerVoice.z]
         }
         guard levels().allSatisfy({ $0 == 0 }) else {
             throw localSpeechError("Notch entrance began with a synthetic microphone signal")

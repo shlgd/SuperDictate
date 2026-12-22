@@ -45,7 +45,7 @@ struct DownloadDiagnosticRecord: Codable, Sendable {
         case click, start, duplicate, stage, progress, ui, cancel, cancelled, completed, failed, retry, response, export
     }
     enum Model: String, Codable, Sendable {
-        case whisper_large_v3, whisper_turbo, qwen_06, qwen_17, gigaam_v3
+        case whisper_large_v3, whisper_turbo, qwen_06, qwen_17, gigaam_v3, parakeet_ultra
     }
     let event: Event
     var model: Model?

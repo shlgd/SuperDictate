@@ -14,13 +14,13 @@ jobs:
     steps:
       - name: Install from the public command
         run: |
-          curl -fsSL https://raw.githubusercontent.com/shlgd/SuperDictate/main/install.sh | \
+          curl -fsSL "https://raw.githubusercontent.com/shlgd/SuperDictate/${GITHUB_REF_NAME}/install.sh" | \
             SUPERDICTATE_NO_OPEN=1 bash
       - name: Verify installed release
         run: |
           test -x /Applications/SuperDictate.app/Contents/MacOS/SuperDictate
           test "$(plutil -extract CFBundleIdentifier raw -o - /Applications/SuperDictate.app/Contents/Info.plist)" = "com.local.superdictate"
-          test "$(plutil -extract CFBundleShortVersionString raw -o - /Applications/SuperDictate.app/Contents/Info.plist)" = "0.2.49"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - /Applications/SuperDictate.app/Contents/Info.plist)" = "0.2.50"
           test -f /Applications/SuperDictate.app/Contents/Resources/local-asr.py
           test -f /Applications/SuperDictate.app/Contents/Resources/SuperDictate-SpeechRuntime.tar.gz
           file /Applications/SuperDictate.app/Contents/MacOS/SuperDictate | grep -q arm64

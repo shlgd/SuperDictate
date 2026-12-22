@@ -1,0 +1,283 @@
+{
+  "schema": 1,
+  "models": [
+    {
+      "id": "whisper_turbo",
+      "variant": "openai_whisper-large-v3-v20240930_turbo_632MB",
+      "revision": "0f63a7800b00dd0226abd051b906c246e1907482",
+      "files": [
+        {
+          "path": "AudioEncoder.mlmodelc/analytics/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/analytics/coremldata.bin",
+          "bytes": 243,
+          "sha256": "0dd9f529c744ed3c6be67f699588f7aadc4f366b5b7301dc31bd3f199944fbcc"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/coremldata.bin",
+          "bytes": 348,
+          "sha256": "ffa9eb76e8e9d9be75a4d527e5249e61d67fd43081c5aa110fd24efa6c8c5ea3"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/metadata.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/metadata.json",
+          "bytes": 1974,
+          "sha256": "2cd0538f90a012de3f07d38669026d527490eff1dcfd2479a81c48206a90f0a2"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/model.mil",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/model.mil",
+          "bytes": 7589739,
+          "sha256": "ef5a252831e61bb91d6547fe1add3d0658895b518d47d70004322b40a2192668"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/weights/weight.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/weights/weight.bin",
+          "bytes": 421968768,
+          "sha256": "e4740fa28ed65907af754af893dfce98473fafb84dd8d718ad346985fe7678c1"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/analytics/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/analytics/coremldata.bin",
+          "bytes": 243,
+          "sha256": "c5be419f8622083ac7046306400643539f0e7577c843448c36defc090d41e7ce"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/coremldata.bin",
+          "bytes": 329,
+          "sha256": "98efa1e351b759e078c4044668926d32bee886caf7596ae897e08e21da45565a"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/metadata.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/metadata.json",
+          "bytes": 1850,
+          "sha256": "2bc552e09a6f124d9e6c178dd1a6979e010206acb26308b2224887c9dcbeb35f"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/model.mil",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/model.mil",
+          "bytes": 10143,
+          "sha256": "c270b95b5f81d7f7d0b8a3e8f991d4e5812a37cad29349868a35b91f3a6a4463"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/weights/weight.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/weights/weight.bin",
+          "bytes": 373376,
+          "sha256": "009d9fb8f6b589accfa08cebf1c712ef07c3405229ce3cfb3a57ee033c9d8a49"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/analytics/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/analytics/coremldata.bin",
+          "bytes": 243,
+          "sha256": "4b5119bdc621c3c494f63846dc3ed43852e88826fc3b6345d42272d4b7e67724"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/coremldata.bin",
+          "bytes": 633,
+          "sha256": "605dad4099a82cf2c7afe93e6d8e322f1c16d4160ab27bd017ec2517b81c1bdd"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/metadata.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/metadata.json",
+          "bytes": 4924,
+          "sha256": "e3ce6d83884552ffcc2c34799e8e1211dcda59f1aaea5a79bf988c6cd16abbf0"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/model.mil",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/model.mil",
+          "bytes": 217177,
+          "sha256": "ebaf8566f367b6465276c3ed57bb99063888fa955b67828585bf19db24c85f56"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/weights/weight.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/weights/weight.bin",
+          "bytes": 203199860,
+          "sha256": "d69700903d518ada33170ab77faaaf464496fb9ff65752c6d5a6109aa2fb02db"
+        },
+        {
+          "path": "config.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/config.json",
+          "bytes": 1149,
+          "sha256": "f01d83dd891791d6f12421c05d3ed8ebbe70866f10d6c9a7a7e80b558ce5a0f1"
+        },
+        {
+          "path": "generation_config.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3-v20240930_turbo_632MB/generation_config.json",
+          "bytes": 2767,
+          "sha256": "7fbb053a023be11fbeccd8421811610308143daa93d9617c52aab4a0fa1491c6"
+        },
+        {
+          "path": "Tokenizer/config.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/config.json",
+          "bytes": 1272,
+          "sha256": "ad0e8d1e46f4d01f7861a21509e5d0f977d6cc1f367a370603c92541d819807b"
+        },
+        {
+          "path": "Tokenizer/special_tokens_map.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/special_tokens_map.json",
+          "bytes": 2072,
+          "sha256": "1c70773c078cb2ca96e0fcff113102f1d3e2b1504272c3bb63b035d4a6700d87"
+        },
+        {
+          "path": "Tokenizer/tokenizer.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer.json",
+          "bytes": 2480617,
+          "sha256": "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca"
+        },
+        {
+          "path": "Tokenizer/tokenizer_config.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer_config.json",
+          "bytes": 282843,
+          "sha256": "844b642c73a91359722f47b35705f7174686df33d252695d8572cf9ac03a6389"
+        }
+      ]
+    },
+    {
+      "id": "whisper_large_v3",
+      "variant": "openai_whisper-large-v3",
+      "revision": "0f63a7800b00dd0226abd051b906c246e1907482",
+      "files": [
+        {
+          "path": "AudioEncoder.mlmodelc/analytics/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/AudioEncoder.mlmodelc/analytics/coremldata.bin",
+          "bytes": 243,
+          "sha256": "195e35e9fbaa218cd59eca69988a2165245e5bfccc4a5d9776847e8955d1625a"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/AudioEncoder.mlmodelc/coremldata.bin",
+          "bytes": 348,
+          "sha256": "273d6cd004f95763e9d03e5d36622f11038819a81b9eafed64b1d95444e04f62"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/metadata.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/AudioEncoder.mlmodelc/metadata.json",
+          "bytes": 1826,
+          "sha256": "db0d80a1046e03e211928cd2918d5e5924947f4ecbcee5232b125f0f59757fbc"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/model.mil",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/AudioEncoder.mlmodelc/model.mil",
+          "bytes": 581035,
+          "sha256": "3e7737df445ef8fc13238970e3e518c0c6455bcadb6371df2ede1f22dcb8a8e0"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/model.mlmodel",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/AudioEncoder.mlmodelc/model.mlmodel",
+          "bytes": 408667,
+          "sha256": "bf0987c0d8c3fe180877b12ba5b4ac1d890e011f2103926e53186089feced575"
+        },
+        {
+          "path": "AudioEncoder.mlmodelc/weights/weight.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/AudioEncoder.mlmodelc/weights/weight.bin",
+          "bytes": 1273974400,
+          "sha256": "eb07bab32dcd62ce653b5b288bd6c27bdc5a538be309f242e33ed05e1cb53457"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/analytics/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/MelSpectrogram.mlmodelc/analytics/coremldata.bin",
+          "bytes": 243,
+          "sha256": "091a361134891f94e613562771beea0d93a9aefbc6984ba86c60f856e07a508f"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/MelSpectrogram.mlmodelc/coremldata.bin",
+          "bytes": 329,
+          "sha256": "f3c5778c86d6fbc6a9817a56dbcac05a946a4d95c77f6db8355572f3be9e9a68"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/metadata.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/MelSpectrogram.mlmodelc/metadata.json",
+          "bytes": 1850,
+          "sha256": "1a94f4dfaec25549cbb386fe59b68c67a7a5af4a1c672a5998e5a84b9111135b"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/model.mil",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/MelSpectrogram.mlmodelc/model.mil",
+          "bytes": 10187,
+          "sha256": "17977ed2332430c6cc4c1da2516f2cd4deb662d65ae38d72725ab157f32d4949"
+        },
+        {
+          "path": "MelSpectrogram.mlmodelc/weights/weight.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/MelSpectrogram.mlmodelc/weights/weight.bin",
+          "bytes": 373376,
+          "sha256": "97a66b915cd3fc97dcba6806d92381e1a56024b8f68c1a1cd370d4c92505fe87"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/analytics/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/TextDecoder.mlmodelc/analytics/coremldata.bin",
+          "bytes": 243,
+          "sha256": "7c151c6259c279aa7922d60e82c7851bbad1df10018b1cebc566aa6c2aee5e0f"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/coremldata.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/TextDecoder.mlmodelc/coremldata.bin",
+          "bytes": 637,
+          "sha256": "f41a7939b47f7cf127aa69dfd8c552a141dc773b936bf8621aeffcd201fb9e30"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/metadata.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/TextDecoder.mlmodelc/metadata.json",
+          "bytes": 4770,
+          "sha256": "de900a968f7640e9775c28268e348a0bc6559a4a92defae07d91e7effa838246"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/model.mil",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/TextDecoder.mlmodelc/model.mil",
+          "bytes": 1010477,
+          "sha256": "f8273cbf61aac4a43118a9090fc4d580678ea04abda473b4cb9dda2647d25c27"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/model.mlmodel",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/TextDecoder.mlmodelc/model.mlmodel",
+          "bytes": 745579,
+          "sha256": "680d8dfb7c7d8f1f852071ac7bdc96e55c696d0b822e70861045efb426b0a27b"
+        },
+        {
+          "path": "TextDecoder.mlmodelc/weights/weight.bin",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/TextDecoder.mlmodelc/weights/weight.bin",
+          "bytes": 1813201716,
+          "sha256": "680f398925225a313c62da0221aa0a58c9f1bffac5c36f20c449a70a7c9b1e55"
+        },
+        {
+          "path": "config.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/config.json",
+          "bytes": 1163,
+          "sha256": "798b69c08cf93b2b03d94bea6eb3eb25fd4712259712d8a62ed2483fdf818a9e"
+        },
+        {
+          "path": "generation_config.json",
+          "url": "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/0f63a7800b00dd0226abd051b906c246e1907482/openai_whisper-large-v3/generation_config.json",
+          "bytes": 2810,
+          "sha256": "d24f9cca0f448609a71ae044b736023706382f45e9700e0dffb2559d10cf1fea"
+        },
+        {
+          "path": "Tokenizer/config.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/config.json",
+          "bytes": 1272,
+          "sha256": "ad0e8d1e46f4d01f7861a21509e5d0f977d6cc1f367a370603c92541d819807b"
+        },
+        {
+          "path": "Tokenizer/special_tokens_map.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/special_tokens_map.json",
+          "bytes": 2072,
+          "sha256": "1c70773c078cb2ca96e0fcff113102f1d3e2b1504272c3bb63b035d4a6700d87"
+        },
+        {
+          "path": "Tokenizer/tokenizer.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer.json",
+          "bytes": 2480617,
+          "sha256": "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca"
+        },
+        {
+          "path": "Tokenizer/tokenizer_config.json",
+          "url": "https://huggingface.co/openai/whisper-large-v3/resolve/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer_config.json",
+          "bytes": 282843,
+          "sha256": "844b642c73a91359722f47b35705f7174686df33d252695d8572cf9ac03a6389"
+        }
+      ]
+    }
+  ]
+}

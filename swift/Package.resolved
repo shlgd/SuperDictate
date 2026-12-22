@@ -1,12 +1,12 @@
 {
-  "originHash" : "8495e25d4db5b60e0f58a9ae89e62dda25e0e3f16a89369e1d6225edba875e34",
+  "originHash" : "5fd2c221bfdf7291785fc132c5e505a46665708a36abd96fbe33e7726cafd052",
   "pins" : [
     {
       "identity" : "fluidaudio",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/FluidInference/FluidAudio.git",
       "state" : {
-        "revision" : "313feb4bd692780a9a5b5fa9048fdb119486dde8"
+        "revision" : "a4a2679591e9c9c2fa73c417f60c5cdc1930bdfb"
       }
     }
   ],

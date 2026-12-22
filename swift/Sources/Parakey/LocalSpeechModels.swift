@@ -3,8 +3,8 @@ import Darwin
 
 enum LocalSpeechPaths {
     static var root: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/SuperDictate/LocalModels")
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SuperDictate/LocalModels", isDirectory: true)
     }
 
     static var script: URL {
@@ -19,6 +19,7 @@ enum LocalSpeechPaths {
     }
 
     static func isInstalled(_ profile: SpeechModelProfile) -> Bool {
+        if profile.usesNativeDownload { return NativeSpeechModels.isInstalled(profile) }
         guard profile.isExperimental else { return true }
         let marker = root.appendingPathComponent("models/\(profile.rawValue)/ready.json")
         guard FileManager.default.isExecutableFile(atPath: python(profile).path),
@@ -150,6 +151,9 @@ final class LocalSpeechProcess: @unchecked Sendable {
 
     func launch(python: URL, command: String, profile: SpeechModelProfile,
                 onMessage: @escaping @Sendable (LocalSpeechMessage) -> Void = { _ in }) async throws {
+        guard AppDistribution.allowsExternalRuntime else {
+            throw localSpeechError("External speech runtimes are unavailable in this build.")
+        }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 do {
@@ -371,6 +375,10 @@ final class LocalModelDownloads {
 
     nonisolated private static func installModel(_ selection: SpeechModelProfile, _ process: LocalSpeechProcess,
                                                  _ receive: @escaping @Sendable (LocalSpeechMessage) -> Void) async throws {
+        if selection.usesNativeDownload {
+            try await NativeSpeechModels.download(selection, progress: receive)
+            return
+        }
         log("local model download stage: storage-cleanup")
         DownloadDiagnostics.shared.record(.stage, model: selection, stage: .storage)
         receive(LocalSpeechMessage(phase: "storage"))

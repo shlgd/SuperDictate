@@ -386,6 +386,9 @@ struct AuroraParameters {
   float4x4 outerShapeB;
   float4 colorMotion;
   float4 layerVoice;
+  float4x4 coreShapeA;
+  float4x4 coreShapeB;
+  float4 shapeMeans;
 };
 struct AuroraVertex {
   float4 position [[position]];
@@ -416,6 +419,19 @@ float membranePerimeter(float2 p,float2 size,float radius) {
     along = side+quarter+p.x-radius;
   }
   return clamp(along/max(total,1.0),0.0,1.0);
+}
+float capsulePerimeter(float2 p,float2 size) {
+  float radius=size.y*0.5;
+  float straight=size.x-2.0*radius;
+  float along;
+  if (p.x<radius) {
+    along=2.0*straight+M_PI_F*radius+(atan2(radius-p.y,radius-p.x)+M_PI_F*0.5)*radius;
+  } else if (p.x>size.x-radius) {
+    along=straight+(atan2(p.y-radius,p.x-(size.x-radius))+M_PI_F*0.5)*radius;
+  } else {
+    along=p.y<radius ? p.x-radius : straight+M_PI_F*radius+size.x-radius-p.x;
+  }
+  return fract(along/max(2.0*straight+2.0*M_PI_F*radius,1.0));
 }
 float3 membraneColor(float coordinate,constant AuroraParameters &u) {
   float f = fract(coordinate)*5.0;
@@ -501,12 +517,15 @@ float notchCueEnergy(float age) {
   return mix(notchCueEnvelope[index],notchCueEnvelope[index+1],fract(coordinate))*(1.0-smoothstep(0.40,0.56,age));
 }
 fragment half4 notchAurora(AuroraVertex in [[stage_in]],constant AuroraParameters &u [[buffer(0)]]) {
+  bool standalone=u.colorMotion.y>0.0;
+  bool hasCameraCutout=u.colorMotion.z>0.5 && !standalone;
   float2 size = u.camera+float2(0,12);
-  float2 worldPosition = in.uv*u.canvas-float2((u.canvas.x-u.camera.x)*0.5,-12);
-  float housingDistance = roundedRectSDF(worldPosition-size*0.5,size*0.5,9);
+  float radius=standalone ? size.y*0.5 : 9.0;
+  float2 worldPosition = in.uv*u.canvas-float2((u.canvas.x-u.camera.x)*0.5,standalone ? u.colorMotion.y : -12.0);
+  float housingDistance = roundedRectSDF(worldPosition-size*0.5,size*0.5,radius);
   float housingAA = max(fwidth(housingDistance),0.65);
   float housingMask = smoothstep(-housingAA,housingAA,housingDistance);
-  float cameraMask = smoothstep(-3.0-housingAA,-3.0+housingAA,housingDistance);
+  float cameraMask = hasCameraCutout ? smoothstep(-3.0-housingAA,-3.0+housingAA,housingDistance) : 1.0;
   float entranceProgress = u.timing.z<0.0 ? 1.0 : clamp(u.timing.z/max(u.entrance.x,0.001),0.0,1.0);
   float entranceAge = entranceProgress*0.56;
   float entranceTravel = clamp(entranceAge/0.17,0.0,1.0);
@@ -514,11 +533,11 @@ fragment half4 notchAurora(AuroraVertex in [[stage_in]],constant AuroraParameter
   float entranceImpulse = u.activity.z>0.5 ? 0.0 : pow(entranceReturn,3.0)*pow(1.0-entranceReturn,4.0)/0.008393004;
   float entranceLight = u.activity.z>0.5 ? 0.0 : 0.45*notchCueEnergy(entranceAge);
   float entranceScale = u.activity.z>0.5 ? 1.0 : (1.0-pow(1.0-entranceTravel,3.0)*(1.0+entranceTravel))*(1.0+0.028*entranceImpulse);
-  float2 entranceOrigin = float2(size.x*0.5,size.y);
+  float2 entranceOrigin = float2(size.x*0.5,standalone ? size.y*0.5 : size.y);
   float2 position = entranceOrigin+(worldPosition-entranceOrigin)/max(entranceScale,0.001);
-  float distance = roundedRectSDF(position-size*0.5,size*0.5,9);
+  float distance = roundedRectSDF(position-size*0.5,size*0.5,radius);
   float edgeAA = max(fwidth(distance),0.65);
-  float s = membranePerimeter(position,size,9);
+  float s = standalone ? capsulePerimeter(position,size) : membranePerimeter(position,size,9);
   bool reduced = u.activity.z>0.5;
   float processingTime=max(u.output.w,0.0);
   float processingBlend=u.output.w>=0.0 ? smoothstep(0.0,0.24,processingTime) : 0.0;
@@ -553,8 +572,9 @@ fragment half4 notchAurora(AuroraVertex in [[stage_in]],constant AuroraParameter
   first*=1.0+(u.output.w>=0.0 ? 0.06*smoothstep(0.18,0.95,processingTime) : 0.0);
   second*=1.0+(u.output.w>=0.0 ? 0.12*smoothstep(0.30,1.18,processingTime) : 0.0);
   float processingPhase=reduced ? 0.0 : processingTime*2.0*M_PI_F*0.85;
-  float innerWorkingPhase=innerPerimeter*2.0*M_PI_F*1.5-processingPhase;
-  float outerWorkingPhase=outerPerimeter*2.0*M_PI_F*1.5+processingPhase+1.1;
+  float workingCycles=standalone ? 2.0 : 1.5;
+  float innerWorkingPhase=innerPerimeter*2.0*M_PI_F*workingCycles-processingPhase;
+  float outerWorkingPhase=outerPerimeter*2.0*M_PI_F*workingCycles+processingPhase+1.1;
   float innerWorkingWave=(sin(innerWorkingPhase)-0.12*sin(innerWorkingPhase*3.0))/1.12;
   float outerWorkingWave=(sin(outerWorkingPhase)-0.12*sin(outerWorkingPhase*3.0))/1.12;
   first+=busy*(1.2+(reduced ? 0.0 : 2.2*innerWorkingWave));
@@ -562,6 +582,30 @@ fragment half4 notchAurora(AuroraVertex in [[stage_in]],constant AuroraParameter
   float voiceFootprintScale=1.0-0.15*max(innerStrength,outerStrength)*(1.0-busy);
   first*=voiceFootprintScale;
   second*=voiceFootprintScale;
+  float3 topWaveCenters=float3(0.0);
+  float topWaveStrength=0.0;
+  float topWaveMotionRange=1.0;
+  if (!hasCameraCutout && !standalone) {
+    float bodyDrive=mix((1.0-exp(-2.2*voice))/(1.0-exp(-2.2)),voice,busy);
+    topWaveStrength=pow(clamp(bodyDrive,0.0,1.0),0.65);
+    float bodyScale=mix(0.627,mix(1.22,1.1781153,busy),topWaveStrength*voiceSizeGain);
+    float bodyOuter=2.8+max(2.0,50.0*(bodyScale*0.92-0.45));
+    bodyOuter+=entranceImpulse*8.0*(1.0-0.80*topWaveStrength);
+    bodyOuter*=1.0+(u.output.w>=0.0 ? 0.12*smoothstep(0.30,1.18,processingTime) : 0.0);
+    bodyOuter+=busy*2.0;
+    bodyOuter*=1.0-0.15*topWaveStrength*(1.0-busy);
+    float gap=6.0+2.5*topWaveStrength;
+    topWaveCenters=bodyOuter-float3(2.0*gap,gap,0.0);
+    topWaveMotionRange=gap*mix(0.10,0.07,busy);
+    float innerDeviation=(innerStrength-topWaveStrength)*2.5;
+    float outerDeviation=(outerStrength-topWaveStrength)*2.5;
+    if (!reduced) {
+      innerDeviation+=(innerRadius-u.shapeMeans.x)*100.0*innerScale+busy*2.2*innerWorkingWave;
+      outerDeviation+=(outerRadius-u.shapeMeans.y)*100.0*outerScale+busy*3.4*outerWorkingWave;
+    }
+    first=topWaveCenters.y+topWaveMotionRange*tanh(innerDeviation/topWaveMotionRange);
+    second=topWaveCenters.z+topWaveMotionRange*tanh(outerDeviation/topWaveMotionRange);
+  }
   first=first*(1.0-innerDeparture)-3.0*innerDeparture;
   second=second*(1.0-outerDeparture)-3.0*outerDeparture;
   float materialAlpha=0.32+strength*0.16;
@@ -597,15 +641,18 @@ fragment half4 notchAurora(AuroraVertex in [[stage_in]],constant AuroraParameter
   float2 fieldPosition=(position-float2(size.x*0.5,size.y*0.40))/radialScale;
   float fieldAngle=reduced ? 0.55 : u.output.y*0.22+0.35*sin(u.output.y*0.11);
   float2 fieldDirection=float2(cos(fieldAngle),sin(fieldAngle));
-  float processingColorFlow=reduced ? 0.0 : busy*0.15*sin(s*2.0*M_PI_F-processingPhase*0.65);
+  float colorCoordinate=standalone ? position.x/max(size.x,1.0)+0.22*position.y/max(size.y,1.0) : s;
+  float processingColorFlow=reduced ? 0.0 : busy*0.15*sin(colorCoordinate*2.0*M_PI_F-processingPhase*0.65);
   float combinedColorPhase=dot(fieldPosition,fieldDirection)*0.30+length(fieldPosition)*0.10-colorPhase+processingColorFlow;
   float3 outerColor=membraneColor(combinedColorPhase,u);
   float colorFreedom=reduced ? 0.045 : 0.035+0.020*(0.5+0.5*sin(u.output.y*0.13));
   float innerOffset=0.045+sin((innerColorPhase-colorPhase)*2.0*M_PI_F)*colorFreedom;
-  innerOffset+=reduced ? 0.0 : busy*0.07*sin(s*2.0*M_PI_F+processingPhase*0.9);
+  innerOffset+=reduced ? 0.0 : busy*0.07*sin(colorCoordinate*2.0*M_PI_F+processingPhase*0.9);
   float3 innerColor=membraneColor(combinedColorPhase+innerOffset,u);
-  float innerColorCrest=reduced ? 0.0 : pow(0.5+0.5*innerWorkingWave,2.0);
-  float outerColorCrest=reduced ? 0.0 : pow(0.5+0.5*outerWorkingWave,2.0);
+  float innerColorWave=standalone ? sin(colorCoordinate*4.0*M_PI_F-processingPhase) : innerWorkingWave;
+  float outerColorWave=standalone ? sin(colorCoordinate*4.0*M_PI_F+processingPhase+1.1) : outerWorkingWave;
+  float innerColorCrest=reduced ? 0.0 : pow(0.5+0.5*innerColorWave,2.0);
+  float outerColorCrest=reduced ? 0.0 : pow(0.5+0.5*outerColorWave,2.0);
   outerColor=mix(outerColor,membraneColor(combinedColorPhase+0.22,u),busy*0.46*outerColorCrest);
   innerColor=mix(innerColor,membraneColor(combinedColorPhase+innerOffset-0.20,u),busy*0.46*innerColorCrest);
   float3 outerHazeTint=outerColor;
@@ -679,9 +726,45 @@ fragment half4 notchAurora(AuroraVertex in [[stage_in]],constant AuroraParameter
   innerHazeColor=innerHazeColor*innerHazeGain/pow(1.0+innerHazeEnergy,0.125);
   surface+=innerHazeColor*innerHaze*(1.0-alpha);
   alpha+=innerHaze*(1.0-alpha);
+  if (!hasCameraCutout && !standalone) {
+    float coreDeparture=departing && !reduced ? membraneEase(u.timing.w/0.25) : 0.0;
+    float coreVoice=u.layerVoice.w>0.5 ? mix(u.layerVoice.z,0.3,busy) : voice;
+    float coreDrive=mix((1.0-exp(-2.2*coreVoice))/(1.0-exp(-2.2)),coreVoice,busy);
+    float coreStrength=pow(clamp(coreDrive,0.0,1.0),0.65);
+    float coreScale=mix(0.43,0.60,pow(coreStrength,0.84)*voiceSizeGain);
+    float coreRadius=reduced ? 0.5 : liquidRadius(s,u.coreShapeA,u.coreShapeB);
+    float coreDeviation=(coreStrength-topWaveStrength)*2.5;
+    if (!reduced) {
+      coreDeviation+=(coreRadius-u.shapeMeans.z)*100.0*coreScale;
+      coreDeviation+=entranceImpulse*0.4*cos(s*2.0*M_PI_F+1.7)*(1.0-0.75*coreStrength);
+      coreDeviation+=busy*1.2*sin(s*3.0*M_PI_F-processingPhase*0.92+2.2);
+    }
+    float coreOffset=topWaveCenters.x+topWaveMotionRange*tanh(coreDeviation/topWaveMotionRange);
+    coreOffset=coreOffset*(1.0-coreDeparture)-6.0*coreDeparture;
+    float coreDistance=distance-coreOffset;
+    float coreAA=max(fwidth(coreDistance)*0.5,0.18);
+    float coreCoverage=1.0-smoothstep(-coreAA,coreAA,coreDistance);
+    float coreVisibility=visibility*(1.0-coreDeparture);
+    float coreColorShift=reduced ? 0.025 : 0.025+0.020*sin((u.colorMotion.w-colorPhase)*2.0*M_PI_F);
+    float3 coreTint=membraneColor(combinedColorPhase+coreColorShift,u);
+    coreTint=clamp(mix(float3(dot(coreTint,lumaWeights)),coreTint,1.45+speechLight*0.22)
+                   *(1.19+0.32*voiceRadiance),float3(0.0),float3(1.0));
+    if (u.activity.w>0.5) { coreTint=innerColor; }
+    float coreFill=coreCoverage*(0.30+0.04*speechLight)*coreVisibility;
+    surface=surface*(1.0-coreFill)+coreTint*(0.50+0.10*speechLight)*coreFill;
+    alpha=coreFill+alpha*(1.0-coreFill);
+    float coreEdge=abs(coreDistance);
+    float coreLine=(1.0-smoothstep(0.5-coreAA,0.5+coreAA,coreEdge))*(0.78+0.16*speechLight);
+    float coreHalo=exp(-pow(coreEdge/(1.4+1.2*speechLight),2.0))*(0.08+0.19*speechLight);
+    float coreRim=(1.0-(1.0-coreLine)*(1.0-coreHalo))*coreVisibility;
+    float3 coreRimColor=clamp(coreTint*1.13,float3(0.0),float3(1.0));
+    coreRimColor=mix(coreRimColor,float3(1.0),0.15*coreLine);
+    surface=surface*(1.0-coreRim)+coreRimColor*coreRim;
+    alpha=coreRim+alpha*(1.0-coreRim);
+  }
   float housingLineAA=max(fwidth(housingDistance)*0.5,0.18);
   float housingLineDistance=abs(housingDistance);
-  float housingLineVisibility=visibility*smoothstep(0.0,0.45,entranceProgress);
+  float housingLineVisibility=hasCameraCutout ? visibility*smoothstep(0.0,0.45,entranceProgress) : 0.0;
   float housingLineCore=(1.0-smoothstep(1.0-housingLineAA,1.0+housingLineAA,housingLineDistance))
       *(0.86+0.12*speechLight);
   float housingLineHalo=exp(-pow(housingLineDistance/(1.5+1.5*speechLight),2.0))
@@ -699,7 +782,7 @@ fragment half4 notchAurora(AuroraVertex in [[stage_in]],constant AuroraParameter
   surface=surface*(1.0-housingLineHighlight)+float3(housingLineHighlight);
   alpha=housingLineHighlight+alpha*(1.0-housingLineHighlight);
   half4 radiance = half4(half3(surface),half(alpha));
-  return u.output.x>0.5 ? mix(half4(0,0,0,1),radiance,half(housingMask)) : radiance;
+  return u.output.x>0.5 && hasCameraCutout ? mix(half4(0,0,0,1),radiance,half(housingMask)) : radiance;
 }
 
 """#

@@ -42,6 +42,9 @@ enum PackagedSpeechRuntime {
     }
 
     static func ensure(progress: @escaping @Sendable (LocalSpeechMessage) -> Void) async throws -> URL {
+        #if APP_STORE
+        throw localSpeechError("External speech runtimes are unavailable in this App Store build.")
+        #else
         let specification = try manifest()
         let bundled = manifestURL.deletingLastPathComponent().appendingPathComponent("SuperDictate-SpeechRuntime.tar.gz")
         let source: URL
@@ -52,6 +55,7 @@ enum PackagedSpeechRuntime {
             source = remote
         } else { throw localSpeechError("The packaged speech runtime is missing. Reinstall SuperDictate.", category: .filesystem) }
         return try await ensure(archive: source, manifest: specification, progress: progress)
+        #endif
     }
 
     static func ensure(root: URL = LocalSpeechPaths.root, archive: URL,

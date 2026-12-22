@@ -27,11 +27,13 @@ import AVFoundation
 import AudioToolbox
 import Foundation
 import CoreGraphics
+import Carbon
 import CryptoKit
 import Darwin
 import ApplicationServices
 import FluidAudio
 import IOKit
+import IOKit.hidsystem
 import QuartzCore
 import Security
 import ServiceManagement
@@ -53,7 +55,6 @@ let RIGHT_SHIFT_KEYCODE: CGKeyCode = 60
 let FN_KEYCODE: CGKeyCode = 63
 let ESCAPE_KEYCODE: CGKeyCode = 53
 let RETURN_KEYCODE: CGKeyCode = 36
-let ENTER_AFTER_INSERT_DELAY_NANOSECONDS: UInt64 = 120_000_000
 let MIN_CLIP_SECONDS: Double = 0.25
 let UPDATE_CHECK_FIRST_DELAY_SECONDS: TimeInterval = 30
 let UPDATE_CHECK_INTERVAL_SECONDS: TimeInterval = 6 * 3600  // 6h
@@ -100,10 +101,8 @@ let HOTKEY_CAPTURE_BEGIN_NOTIFICATION = Notification.Name("com.local.superdictat
 let HOTKEY_CAPTURE_END_NOTIFICATION = Notification.Name("com.local.superdictate.hotkey-capture-end")
 let SETTINGS_CHANGED_NOTIFICATION = Notification.Name("com.local.superdictate.settings-changed")
 let HOTKEY_CAPTURE_FAILSAFE_SECONDS: TimeInterval = 45
-let HISTORY_HOTKEY_DEBOUNCE_SECONDS: TimeInterval = 0.25
 let DICTATION_ERROR_FLASH_SECONDS: TimeInterval = 1.5  // how long the menu-bar icon flags a dropped dictation before returning to idle
 let AUDIO_START_RETRY_DELAYS_SECONDS: [UInt64] = [1, 3, 8]
-let AUDIO_IDLE_STOP_DELAY_SECONDS: TimeInterval = 5
 let AUDIO_CONFIGURATION_CHANGE_SUPPRESSION_SECONDS: TimeInterval = 1
 let MODEL_DOWNLOAD_HEADROOM_BYTES: Int64 = 500 * 1024 * 1024
 
@@ -243,6 +242,23 @@ private func hotkeyModifierSymbols(_ flags: CGEventFlags) -> String {
     if flags.contains(.maskCommand) { result += "⌘" }
     if flags.contains(.maskSecondaryFn) { result += "fn" }
     return result
+}
+
+func hotkeyKeycapLabels(_ choice: HotkeyChoice) -> [String] {
+    let modifiers: [(CGEventFlags, String)] = [
+        (.maskControl, "⌃"), (.maskAlternate, "⌥"), (.maskShift, "⇧"),
+        (.maskCommand, "⌘"), (.maskSecondaryFn, "fn"),
+    ]
+    var labels = modifiers.filter { choice.requiredModifiers.contains($0.0) }.map(\.1)
+    if let primary = choice.modifierFlag,
+       let symbol = modifiers.first(where: { $0.0 == primary })?.1 {
+        labels.append(symbol)
+    } else {
+        let special: [CGKeyCode: String] = [36: "↩", 48: "⇥", 49: "␣", 51: "⌫", 76: "⌤",
+            115: "↖", 116: "⇞", 117: "⌦", 119: "↘", 121: "⇟", 123: "←", 124: "→", 125: "↓", 126: "↑"]
+        labels.append(special[choice.keycode] ?? hotkeyKeyName(for: choice.keycode))
+    }
+    return labels
 }
 
 private func modifierHotkeyName(primary: HotkeyChoice,
@@ -457,6 +473,7 @@ let DICTATION_LANGUAGE_DISPLAY: [DictationLanguage: String] = [
 
 enum SpeechModelProfile: String, CaseIterable, Sendable {
     case multilingualV3 = "multilingual_v3"
+    case parakeetUltra = "parakeet_ultra"
     case whisperLargeV3 = "whisper_large_v3"
     case whisperTurbo = "whisper_turbo"
     case qwenSmall = "qwen_06"
@@ -469,7 +486,7 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
     static let productionDefault: SpeechModelProfile = .multilingualV3
 
     var isProductionSupported: Bool {
-        self != .englishUnified
+        self != .englishUnified && (AppDistribution.allowsExternalRuntime || isNativeWhisper || !isExperimental)
     }
 
     var productionProfile: SpeechModelProfile {
@@ -491,6 +508,7 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
         switch self {
         case .multilingualV3:
             return "Parakeet TDT v3"
+        case .parakeetUltra: return "Parakeet Ultra"
         case .englishUnified:
             return "Parakeet Unified"
         case .whisperLargeV3: return "Whisper Large-v3"
@@ -502,6 +520,8 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
     }
 
     var aboutModelText: String {
+        if self == .parakeetUltra { return "FluidAudio · Parakeet Ultra (Core ML / ANE)" }
+        if isNativeWhisper { return shortName + " · WhisperKit / Core ML · on-device" }
         if isExperimental { return shortName + " · local managed runtime" }
         switch self {
         case .multilingualV3:
@@ -544,6 +564,13 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
     var downloadSizeText: String {
         "about 500-700 MB"
     }
+
+    var isNativeWhisper: Bool {
+        AppDistribution.isAppStore && (self == .whisperLargeV3 || self == .whisperTurbo)
+    }
+
+    var usesNativeDownload: Bool { self == .parakeetUltra || isNativeWhisper }
+    var isParakeet: Bool { self == .multilingualV3 || self == .parakeetUltra }
 
     var isExperimental: Bool { self != .multilingualV3 && self != .englishUnified }
     static var selectable: [Self] { allCases.filter(\.isProductionSupported) }
@@ -629,8 +656,9 @@ enum RecordingHUDVisualStyle: String, CaseIterable {
 }
 
 @MainActor
-private func selectedRecordingHUDNotchGeometry() -> NotchHUDGeometry? {
-    Settings.shared.recordingHUDVisualStyle.geometry(for: NotchHUDGeometry.current)
+private func selectedRecordingHUDNotchGeometry(on screen: NSScreen? = nil) -> NotchHUDGeometry? {
+    let geometry = screen.flatMap { NotchHUDGeometry.on($0) } ?? NotchHUDGeometry.current
+    return Settings.shared.recordingHUDVisualStyle.geometry(for: geometry)
 }
 
 enum RecordingHUDSize: String, CaseIterable {
@@ -805,7 +833,7 @@ struct DictationUsageDaySlot: Equatable {
     let usage: DailyDictationUsage
 }
 
-struct DictationUsageWeekSnapshot: Equatable {
+struct DictationUsageSnapshot: Equatable {
     let days: [DictationUsageDaySlot]
 
     var totalDictations: Int { days.reduce(0) { $0 + $1.usage.dictationCount } }
@@ -870,18 +898,19 @@ func addingDictationUsageSample(to stats: [DailyDictationUsage],
     return mergedDailyDictationUsage(next)
 }
 
-func lastSevenCompletedDictationUsage(_ stats: [DailyDictationUsage],
-                                      referenceDate: Date,
-                                      calendar: Calendar) -> DictationUsageWeekSnapshot {
+func recentDictationUsage(_ stats: [DailyDictationUsage],
+                          dayCount: Int = 7,
+                          referenceDate: Date,
+                          calendar: Calendar) -> DictationUsageSnapshot {
     let byDay = Dictionary(uniqueKeysWithValues: mergedDailyDictationUsage(stats).map { ($0.day, $0) })
     let today = calendar.startOfDay(for: referenceDate)
-    let days = (1...7).reversed().compactMap { offset -> DictationUsageDaySlot? in
+    let days = (0..<max(1, min(DICTATION_USAGE_MAX_DAYS, dayCount))).reversed().compactMap { offset -> DictationUsageDaySlot? in
         guard let date = calendar.date(byAdding: .day, value: -offset, to: today) else { return nil }
         let key = dictationUsageDayKey(for: date, calendar: calendar)
         return DictationUsageDaySlot(date: date,
                                      usage: byDay[key] ?? DailyDictationUsage(day: key))
     }
-    return DictationUsageWeekSnapshot(days: days)
+    return DictationUsageSnapshot(days: days)
 }
 
 func importedDailyDictationUsage(from logText: String,
@@ -971,6 +1000,7 @@ struct DictationLatencyMetrics: Equatable {
     let audioDetachSeconds: Double
     let journalFlushSeconds: Double
     let audioFlattenSeconds: Double
+    let audioStopSeconds: Double
     let transcribingUISeconds: Double
     let taskQueueSeconds: Double
     let releaseToASRSeconds: Double
@@ -1005,6 +1035,7 @@ struct DictationLatencyMetrics: Equatable {
             "audio_detach=\(millisecondsLabel(audioDetachSeconds))",
             "journal_flush=\(millisecondsLabel(journalFlushSeconds))",
             "audio_flatten=\(millisecondsLabel(audioFlattenSeconds))",
+            "audio_stop_during_asr=\(millisecondsLabel(audioStopSeconds))",
             "transcribing_ui_overlap=\(millisecondsLabel(transcribingUISeconds))",
             "task_queue=\(millisecondsLabel(taskQueueSeconds))",
             "release_to_asr=\(millisecondsLabel(releaseToASRSeconds))",
@@ -2296,141 +2327,6 @@ private final class AgentInstanceLock {
     }
 }
 
-struct AgentRuntimeState: Codable {
-    var status: String
-    var detail: String
-    var updatedAt: TimeInterval
-    var pid: Int32
-    var isReady: Bool
-    var isRecording: Bool
-    var isTranscribing: Bool
-    var speechModelReady: Bool
-    var missingPermissions: [String]
-    var hotkeyName: String
-    var triggerMode: String
-    var downloadProgressFraction: Double?
-    var modelDownloadPhase: String?
-    var modelDownloadedBytes: Int64?
-    var modelDownloadTotalBytes: Int64?
-    var modelDownloadBytesPerSecond: Double?
-    var modelDownloadEstimatedSecondsRemaining: Double?
-    var modelDownloadProgressUpdatedAt: TimeInterval?
-}
-
-enum AgentRuntimeStateStore {
-    static var url: URL {
-        (try? superDictateApplicationSupportDirectory()
-            .appendingPathComponent(AGENT_STATUS_FILE_NAME)) ??
-        FileManager.default.temporaryDirectory.appendingPathComponent(AGENT_STATUS_FILE_NAME)
-    }
-
-    static func write(_ state: AgentRuntimeState) {
-        do {
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: url, options: [.atomic])
-        } catch {
-            log("agent state write failed: \(error.localizedDescription)")
-        }
-    }
-
-    static func read() -> AgentRuntimeState? {
-        do {
-            let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode(AgentRuntimeState.self, from: data)
-        } catch {
-            return nil
-        }
-    }
-}
-
-enum SuperDictateControlPanelRegistry {
-    static var url: URL {
-        (try? superDictateApplicationSupportDirectory()
-            .appendingPathComponent(CONTROL_PANEL_PID_FILE_NAME)) ??
-        FileManager.default.temporaryDirectory.appendingPathComponent(CONTROL_PANEL_PID_FILE_NAME)
-    }
-
-    @MainActor
-    static func activateExistingPanelIfPresent() -> Bool {
-        guard let pid = currentPanelPID() else {
-            return false
-        }
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate(options: [.activateAllWindows])
-            return true
-        }
-        return false
-    }
-
-    static func terminateExistingPanelIfPresent() -> Bool {
-        guard let pid = currentPanelPID() else { return false }
-        if let app = NSRunningApplication(processIdentifier: pid),
-           app.terminate() {
-            return true
-        }
-        kill(pid, SIGTERM)
-        return true
-    }
-
-    static func claimCurrentPanel() -> Bool {
-        for _ in 0..<2 {
-            let fd = Darwin.open(
-                url.path,
-                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                mode_t(S_IRUSR | S_IWUSR)
-            )
-            if fd >= 0 {
-                do {
-                    try writeAllData(Data("\(getpid())\n".utf8), to: fd)
-                    guard Darwin.close(fd) == 0 else {
-                        _ = Darwin.unlink(url.path)
-                        log("control panel pid close failed")
-                        return false
-                    }
-                    return true
-                } catch {
-                    _ = Darwin.close(fd)
-                    _ = Darwin.unlink(url.path)
-                    log("control panel pid write failed: \(error.localizedDescription)")
-                    return false
-                }
-            }
-
-            guard errno == EEXIST else {
-                log("control panel pid claim failed: \(currentPOSIXError().localizedDescription)")
-                return false
-            }
-            if currentPanelPID() != nil {
-                return false
-            }
-            _ = Darwin.unlink(url.path)
-        }
-        return false
-    }
-
-    static func clearCurrentPanel() {
-        guard let raw = try? String(contentsOf: url, encoding: .utf8),
-              let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-              pid == getpid() else { return }
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    private static func currentPanelPID() -> Int32? {
-        guard let raw = try? String(contentsOf: url, encoding: .utf8),
-              let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-              pid > 0,
-              pid != getpid(),
-              processIsAlive(pid: pid) else {
-            return nil
-        }
-        return pid
-    }
-
-    private static func processIsAlive(pid: Int32) -> Bool {
-        kill(pid, 0) == 0 || errno == EPERM
-    }
-}
-
 struct ProcessRunResult {
     let status: Int32
     let output: String
@@ -2452,6 +2348,9 @@ enum SuperDictateAgentService {
     }
 
     static func installAndStart() throws {
+        #if APP_STORE
+        throw localSpeechError("App Store builds launch directly without installing a background agent.")
+        #else
         try writeLaunchAgentPlist()
         _ = runLaunchctl(["bootstrap", launchDomain, launchAgentURL.path])
         _ = runLaunchctl(["enable", launchService])
@@ -2467,6 +2366,7 @@ enum SuperDictateAgentService {
                           code: Int(kick.status),
                           userInfo: [NSLocalizedDescriptionKey: kick.output])
         }
+        #endif
     }
 
     static func restart() throws {
@@ -2476,6 +2376,7 @@ enum SuperDictateAgentService {
     }
 
     static func stop() {
+        guard AppDistribution.usesLaunchAgent else { return }
         _ = runLaunchctl(["bootout", launchDomain, launchAgentURL.path])
         terminateAgentProcesses()
         try? FileManager.default.removeItem(at: launchAgentURL)
@@ -2483,13 +2384,7 @@ enum SuperDictateAgentService {
     }
 
     static func isAgentRunning() -> Bool {
-        if let state = AgentRuntimeStateStore.read(),
-           state.pid > 0,
-           state.pid != getpid(),
-           processIsAlive(pid: state.pid) {
-            return true
-        }
-        return !agentProcessIDs().isEmpty
+        !agentProcessIDs().isEmpty
     }
 
     static func isAgentLoadedOrRunning() -> Bool {
@@ -2497,6 +2392,7 @@ enum SuperDictateAgentService {
     }
 
     static func agentProcessIDs() -> [Int32] {
+        guard AppDistribution.usesLaunchAgent else { return [] }
         let result = run("/usr/bin/pgrep",
                          ["-f", "\(agentExecutablePath()) \(AGENT_ARGUMENT)"])
         guard result.status == 0 else { return [] }
@@ -2506,7 +2402,10 @@ enum SuperDictateAgentService {
             .filter { $0 != getpid() }
     }
 
-    private static func writeLaunchAgentPlist() throws {
+    static func writeLaunchAgentPlist() throws {
+        #if APP_STORE
+        throw localSpeechError("External launch agents are unavailable in App Store builds.")
+        #else
         let directory = launchAgentURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory,
                                                 withIntermediateDirectories: true,
@@ -2518,7 +2417,7 @@ enum SuperDictateAgentService {
             "Label": AGENT_LABEL,
             "ProgramArguments": [agentExecutablePath(), AGENT_ARGUMENT],
             "RunAtLoad": true,
-            "KeepAlive": true,
+            "KeepAlive": ["SuccessfulExit": false],
             "ProcessType": "Interactive",
             "StandardOutPath": logPath,
             "StandardErrorPath": logPath,
@@ -2527,6 +2426,7 @@ enum SuperDictateAgentService {
                                                       format: .xml,
                                                       options: 0)
         try data.write(to: launchAgentURL, options: [.atomic])
+        #endif
     }
 
     private static func terminateAgentProcesses() {
@@ -2556,11 +2456,18 @@ enum SuperDictateAgentService {
     }
 
     private static func runLaunchctl(_ arguments: [String]) -> ProcessRunResult {
+        #if APP_STORE
+        ProcessRunResult(status: 1, output: "Unavailable in App Store builds")
+        #else
         run("/bin/launchctl", arguments)
+        #endif
     }
 
     @discardableResult
     static func run(_ executable: String, _ arguments: [String]) -> ProcessRunResult {
+        guard !AppDistribution.isAppStore else {
+            return ProcessRunResult(status: 1, output: "External service tools are unavailable in App Store builds")
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -2710,6 +2617,7 @@ final class Settings: @unchecked Sendable {
     private static let keyRecentTranscriptHistory = "recent_transcript_history"
     private static let keyRecentTranscriptEntries = "recent_transcript_entries_v1"
     private static let keyDailyDictationUsage = "daily_dictation_usage_v1"
+    private static let keyUsageStatisticsEnabled = "usage_statistics_enabled_v1"
     private static let keyDidImportDictationUsageLog = "did_import_dictation_usage_log_v1"
     private static let keyShowRecordingWaveform = "show_recording_waveform"
     private static let keyRecordingHUDRecordingColor = "recording_hud_recording_color"
@@ -2723,8 +2631,12 @@ final class Settings: @unchecked Sendable {
     private static let keyPlayFeedbackSounds = "play_feedback_sounds"
     private static let keyShowInDock = "show_in_dock"
     private static let keyShowInMenuBar = "show_in_menu_bar"
+    private static let keyFirstRunCompleted = "first_run_completed_v1"
+    private static let keyFirstRunModelRequested = "first_run_model_requested_v1"
     private static let keyInputDevice = "input_device"
     private static let keyAudioFileTranscriptionOutputDirectory = "audio_file_transcription_output_directory_v1"
+    private static let keyAudioOutputBookmark = "audio_file_output_bookmark_v1"
+    private static let keyCorrectionsSyncBookmark = "corrections_sync_bookmark_v1"
     private static let keyCheckForUpdates = "check_for_updates"
     private static let keyLastUpdateCheckAt = "last_update_check_at"
     private static let keyLastUpdateCheckSource = "last_update_check_source"
@@ -2754,6 +2666,26 @@ final class Settings: @unchecked Sendable {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+    }
+
+    func beginFirstRunIfNeeded() -> Bool {
+        if defaults.object(forKey: Self.keyFirstRunCompleted) != nil {
+            return !firstRunCompleted
+        }
+        let returningUser = defaults.object(forKey: Self.keyActiveRunMarker) != nil
+            || !lastSeenVersion.isEmpty || !recentTranscriptEntries.isEmpty
+        firstRunCompleted = returningUser
+        return !returningUser
+    }
+
+    var firstRunCompleted: Bool {
+        get { defaults.bool(forKey: Self.keyFirstRunCompleted) }
+        set { defaults.set(newValue, forKey: Self.keyFirstRunCompleted) }
+    }
+
+    var firstRunModelRequested: Bool {
+        get { defaults.bool(forKey: Self.keyFirstRunModelRequested) }
+        set { defaults.set(newValue, forKey: Self.keyFirstRunModelRequested) }
     }
 
     @discardableResult
@@ -2929,6 +2861,11 @@ final class Settings: @unchecked Sendable {
         set { defaults.set(newValue, forKey: Self.keyAgentEnabled) }
     }
 
+    var dictationPaused: Bool {
+        get { defaults.bool(forKey: "dictation_paused") }
+        set { defaults.set(newValue, forKey: "dictation_paused"); defaults.synchronize() }
+    }
+
     var pasteSuffix: PasteSuffix {
         get {
             if let v = defaults.string(forKey: Self.keyPasteSuffix), let s = PasteSuffix(rawValue: v) {
@@ -3013,6 +2950,11 @@ final class Settings: @unchecked Sendable {
             }
             defaults.set(cleaned.map(\.text), forKey: Self.keyRecentTranscriptHistory)
         }
+    }
+
+    var usageStatisticsEnabled: Bool {
+        get { defaults.bool(forKey: Self.keyUsageStatisticsEnabled) }
+        set { defaults.set(newValue, forKey: Self.keyUsageStatisticsEnabled) }
     }
 
     var dailyDictationUsage: [DailyDictationUsage] {
@@ -3135,6 +3077,7 @@ final class Settings: @unchecked Sendable {
 
     var muteWhileRecording: Bool {
         get {
+            guard AppDistribution.allowsSystemAudioMute else { return false }
             if defaults.object(forKey: Self.keyMuteWhileRecording) == nil { return true }
             return defaults.bool(forKey: Self.keyMuteWhileRecording)
         }
@@ -3158,7 +3101,10 @@ final class Settings: @unchecked Sendable {
     }
 
     var showInMenuBar: Bool {
-        get { defaults.bool(forKey: Self.keyShowInMenuBar) }
+        get {
+            if defaults.object(forKey: Self.keyShowInMenuBar) == nil { return true }
+            return defaults.bool(forKey: Self.keyShowInMenuBar)
+        }
         set { defaults.set(newValue, forKey: Self.keyShowInMenuBar) }
     }
 
@@ -3179,6 +3125,16 @@ final class Settings: @unchecked Sendable {
         }
     }
 
+    var audioFileOutputBookmark: Data? {
+        get { defaults.data(forKey: Self.keyAudioOutputBookmark) }
+        set { defaults.set(newValue, forKey: Self.keyAudioOutputBookmark) }
+    }
+
+    var correctionsSyncBookmark: Data? {
+        get { defaults.data(forKey: Self.keyCorrectionsSyncBookmark) }
+        set { defaults.set(newValue, forKey: Self.keyCorrectionsSyncBookmark) }
+    }
+
     var audioFileTranscriptionOutputDirectory: String {
         get {
             let stored = defaults.string(forKey: Self.keyAudioFileTranscriptionOutputDirectory)?
@@ -3186,6 +3142,7 @@ final class Settings: @unchecked Sendable {
             return stored.isEmpty ? defaultAudioFileTranscriptionOutputDirectoryURL().path : stored
         }
         set {
+            let previous = audioFileTranscriptionOutputDirectory
             let normalized = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if normalized.isEmpty {
                 defaults.removeObject(forKey: Self.keyAudioFileTranscriptionOutputDirectory)
@@ -3194,11 +3151,13 @@ final class Settings: @unchecked Sendable {
                     .standardizedFileURL.path,
                              forKey: Self.keyAudioFileTranscriptionOutputDirectory)
             }
+            if previous != audioFileTranscriptionOutputDirectory { audioFileOutputBookmark = nil }
         }
     }
 
     var checkForUpdates: Bool {
         get {
+            guard AppDistribution.allowsSelfUpdates else { return false }
             if defaults.object(forKey: Self.keyCheckForUpdates) == nil { return false }
             return defaults.bool(forKey: Self.keyCheckForUpdates)
         }
@@ -3383,11 +3342,13 @@ final class Settings: @unchecked Sendable {
             return normalized
         }
         set {
+            let previous = transcriptCorrectionsSyncFile
             if let normalized = normalizedCorrectionSyncFilePath(newValue) {
                 defaults.set(normalized, forKey: Self.keyTranscriptCorrectionsSyncFile)
             } else {
                 defaults.removeObject(forKey: Self.keyTranscriptCorrectionsSyncFile)
             }
+            if previous != transcriptCorrectionsSyncFile { correctionsSyncBookmark = nil }
         }
     }
 
@@ -3400,6 +3361,11 @@ final class Settings: @unchecked Sendable {
             return .auto
         }
         set { defaults.set(newValue.rawValue, forKey: Self.keyDictationLanguage) }
+    }
+
+    var recognizeWhileRecording: Bool {
+        get { defaults.bool(forKey: "parakeet_recognize_while_recording") }
+        set { defaults.set(newValue, forKey: "parakeet_recognize_while_recording") }
     }
 
     var speechModelProfile: SpeechModelProfile {
@@ -3433,7 +3399,7 @@ final class Settings: @unchecked Sendable {
     }
 
     var aiCleanupEnabled: Bool {
-        get { defaults.bool(forKey: Self.keyAICleanupEnabled) }
+        get { AppDistribution.allowsAICleanup && defaults.bool(forKey: Self.keyAICleanupEnabled) }
         set { defaults.set(newValue, forKey: Self.keyAICleanupEnabled) }
     }
 
@@ -3893,7 +3859,11 @@ final class Permissions {
         case .microphone:
             return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         case .accessibility:
+            #if APP_STORE
+            return CGPreflightPostEventAccess()
+            #else
             return AXIsProcessTrusted()
+            #endif
         case .inputMonitoring:
             return CGPreflightListenEventAccess()
         }
@@ -3914,6 +3884,9 @@ final class Permissions {
                 }
             }
         case .accessibility:
+            #if APP_STORE
+            _ = CGRequestPostEventAccess()
+            #else
             // The AX-trust-with-prompt API shows a native dialog
             // when status is undetermined, falls through silently if
             // already granted. We also open Settings as a fallback
@@ -3924,6 +3897,7 @@ final class Permissions {
             // string literal that matches its documented value.
             let key = "AXTrustedCheckOptionPrompt"
             _ = AXIsProcessTrustedWithOptions([key: kCFBooleanTrue!] as CFDictionary)
+            #endif
         case .inputMonitoring:
             // CGRequestListenEventAccess is the canonical request
             // path for CGEventTap clients. On macOS 26 it registers
@@ -3952,6 +3926,7 @@ final class Permissions {
     /// Only ever called from an explicit, confirmed action in Settings —
     /// never automatically.
     nonisolated static func resetAll() -> [String] {
+        guard !AppDistribution.isAppStore else { return Permission.allCases.map(\.rawValue) }
         let services: [Permission: String] = [
             .microphone: "Microphone",
             .accessibility: "Accessibility",
@@ -3993,6 +3968,25 @@ private struct HotkeyEventSnapshot: Sendable {
 
     var flags: CGEventFlags {
         CGEventFlags(rawValue: flagsRawValue)
+    }
+
+    func physicalModifierDown(for shortcut: HotkeyChoice) -> Bool? {
+        guard let flag = shortcut.modifierFlag else { return nil }
+        guard flags.contains(flag) else { return false }
+        let masks: (primary: UInt64, family: UInt64)
+        switch shortcut.keycode {
+        case 59: masks = (UInt64(NX_DEVICELCTLKEYMASK), UInt64(NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK))
+        case 62: masks = (UInt64(NX_DEVICERCTLKEYMASK), UInt64(NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK))
+        case 56: masks = (UInt64(NX_DEVICELSHIFTKEYMASK), UInt64(NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK))
+        case 60: masks = (UInt64(NX_DEVICERSHIFTKEYMASK), UInt64(NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK))
+        case 55: masks = (UInt64(NX_DEVICELCMDKEYMASK), UInt64(NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK))
+        case 54: masks = (UInt64(NX_DEVICERCMDKEYMASK), UInt64(NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK))
+        case 58: masks = (UInt64(NX_DEVICELALTKEYMASK), UInt64(NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK))
+        case 61: masks = (UInt64(NX_DEVICERALTKEYMASK), UInt64(NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK))
+        default: return nil
+        }
+        guard flagsRawValue & masks.family != 0 else { return nil }
+        return flagsRawValue & masks.primary != 0
     }
 }
 
@@ -4049,7 +4043,8 @@ private func hotkeyRecordingDecision(for event: HotkeyEventSnapshot) -> HotkeyRe
     if event.typeRawValue == CGEventType.flagsChanged.rawValue {
         guard let baseChoice = MODIFIER_HOTKEY_CHOICES.first(where: { $0.keycode == event.keycode }),
               let mask = baseChoice.modifierFlag,
-              event.flags.contains(mask) else {
+              event.flags.contains(mask),
+              event.physicalModifierDown(for: baseChoice) != false else {
             return .ignore
         }
         guard let choice = recordableHotkeyChoice(forKeycode: event.keycode,
@@ -4403,20 +4398,6 @@ private struct HotkeyTransitionResult: Equatable, Sendable {
     static let suppressOnly = HotkeyTransitionResult(suppress: true, actions: [])
 }
 
-private struct RepeatedTriggerGate {
-    private var lastAcceptedAt: TimeInterval?
-
-    mutating func accept(at now: TimeInterval, minimumInterval: TimeInterval) -> Bool {
-        if let lastAcceptedAt,
-           now >= lastAcceptedAt,
-           now - lastAcceptedAt < minimumInterval {
-            return false
-        }
-        lastAcceptedAt = now
-        return true
-    }
-}
-
 private enum HotkeyShortcutEdge: Equatable {
     case press
     case release
@@ -4442,30 +4423,62 @@ private struct HotkeyShortcutResult: Equatable {
 
 private struct HotkeyShortcutState {
     private var primaryModifierDown = false
+    private var primaryKeyDown = false
     private var shortcutDown = false
+    private var primaryGestureClaimed = false
 
-    var isEngaged: Bool { primaryModifierDown || shortcutDown }
+    var isEngaged: Bool { primaryModifierDown || shortcutDown || primaryGestureClaimed }
+    var isPrimaryKeyDown: Bool { primaryModifierDown || primaryKeyDown }
 
     mutating func reset() {
         primaryModifierDown = false
+        primaryKeyDown = false
+        shortcutDown = false
+        primaryGestureClaimed = false
+    }
+
+    mutating func cancelEngagement(untilPrimaryRelease: Bool = false) {
+        primaryGestureClaimed = untilPrimaryRelease && isPrimaryKeyDown
         shortcutDown = false
     }
 
     mutating func consume(_ event: HotkeyEventSnapshot,
-                          shortcut: HotkeyChoice) -> HotkeyShortcutResult {
+                          shortcut: HotkeyChoice,
+                          allowModifierContinuation: Bool = false) -> HotkeyShortcutResult {
         if !shortcut.isModifier {
+            if primaryGestureClaimed {
+                if event.keycode == shortcut.keycode {
+                    if event.typeRawValue == CGEventType.keyUp.rawValue {
+                        primaryKeyDown = false
+                        primaryGestureClaimed = false
+                        return .suppressOnly
+                    }
+                    if event.typeRawValue == CGEventType.keyDown.rawValue { return .suppressOnly }
+                }
+                return .pass
+            }
+            if event.typeRawValue == CGEventType.flagsChanged.rawValue {
+                guard allowModifierContinuation, primaryKeyDown, !shortcutDown,
+                      event.flags.intersection(HOTKEY_SHORTCUT_MODIFIER_MASK) == shortcut.requiredModifiers else { return .pass }
+                shortcutDown = true
+                return .press(suppress: true)
+            }
             guard event.keycode == shortcut.keycode else { return .pass }
             if event.typeRawValue == CGEventType.keyDown.rawValue {
                 guard !event.isAutoRepeat else { return shortcutDown ? .suppressOnly : .pass }
+                primaryKeyDown = true
                 guard !shortcutDown else { return .suppressOnly }
                 let modifiers = event.flags.intersection(HOTKEY_SHORTCUT_MODIFIER_MASK)
                 guard modifiers == shortcut.requiredModifiers else { return .pass }
                 shortcutDown = true
                 return .press(suppress: true)
             }
-            if event.typeRawValue == CGEventType.keyUp.rawValue, shortcutDown {
-                shortcutDown = false
-                return .release(suppress: true)
+            if event.typeRawValue == CGEventType.keyUp.rawValue {
+                primaryKeyDown = false
+                if shortcutDown {
+                    shortcutDown = false
+                    return .release(suppress: true)
+                }
             }
             return .pass
         }
@@ -4483,11 +4496,17 @@ private struct HotkeyShortcutState {
         guard isRelevant else { return .pass }
 
         if event.keycode == shortcut.keycode {
-            if primaryModifierDown {
+            if let physicalDown = event.physicalModifierDown(for: shortcut) {
+                primaryModifierDown = physicalDown
+            } else if primaryModifierDown {
                 primaryModifierDown = false
             } else if event.flags.contains(primaryMask) {
                 primaryModifierDown = true
             }
+        }
+        if primaryGestureClaimed {
+            if !primaryModifierDown { primaryGestureClaimed = false }
+            return .pass
         }
 
         let expectedModifiers = shortcut.requiredModifiers.union(primaryMask)
@@ -4517,6 +4536,9 @@ private struct HotkeyTransitionState {
     private var enterShortcutState = HotkeyShortcutState()
     private var historyShortcutState = HotkeyShortcutState()
     private var toggleActive = false
+    private var pendingToggleStart = false
+    private var pendingToggleFinish = false
+    private var enterShortcutClaimed = false
     private var suppressEscapeKeyUp = false
 
     mutating func resetAll() {
@@ -4524,11 +4546,16 @@ private struct HotkeyTransitionState {
         enterShortcutState.reset()
         historyShortcutState.reset()
         toggleActive = false
+        pendingToggleStart = false
+        pendingToggleFinish = false
+        enterShortcutClaimed = false
         suppressEscapeKeyUp = false
     }
 
     mutating func resetToggleState() {
         toggleActive = false
+        pendingToggleStart = false
+        pendingToggleFinish = false
     }
 
     /// `canStartRecording` mirrors the app-side guard on handlePress
@@ -4549,25 +4576,61 @@ private struct HotkeyTransitionState {
         canStartRecording: Bool = true
     ) -> HotkeyTransitionResult {
         if event.keycode == ESCAPE_KEYCODE {
-            return transitionEscape(for: event, isRecording: isRecording)
+            return transitionEscape(for: event, isRecording: isRecording || toggleActive)
         }
 
-        if let history = transitionHistoryShortcut(for: event,
-                                                    isRecording: isRecording,
-                                                    historyHotkey: historyHotkey) {
-            return history
+        let alternateAllowed = alternateCompletionEnabled && !hotkeyIsModifierPrefix(hotkey, of: enterHotkey)
+        let active = isRecording || toggleActive
+        let standardResult = standardShortcutState.consume(event, shortcut: hotkey)
+        let prefixHeld = standardShortcutState.isEngaged || pendingToggleFinish
+        let historyResult = historyShortcutState.consume(event, shortcut: historyHotkey,
+                                                         allowModifierContinuation: prefixHeld && hotkeyIsSameKeyPrefix(hotkey, of: historyHotkey))
+        let enterResult = enterShortcutState.consume(event, shortcut: enterHotkey,
+                                                     allowModifierContinuation: prefixHeld && hotkeyIsSameKeyPrefix(hotkey, of: enterHotkey))
+        var additionalSuppression = false
+        if let history = transitionHistoryShortcut(historyResult, triggerMode: triggerMode) {
+            if !history.actions.isEmpty { return history }
+            additionalSuppression = history.suppress
         }
-
-        if alternateCompletionEnabled,
-           !hotkeyIsModifierPrefix(hotkey, of: enterHotkey) {
-            if let completion = transitionEnterShortcut(for: event,
-                                                         isRecording: isRecording,
-                                                         enterHotkey: enterHotkey) {
-                return completion
+        if alternateAllowed, let completion = transitionEnterShortcut(enterResult, isRecording: active) {
+            return HotkeyTransitionResult(suppress: completion.suppress || additionalSuppression, actions: completion.actions)
+        }
+        let shortcutResult = HotkeyShortcutResult(edge: standardResult.edge,
+                                                 suppress: standardResult.suppress || additionalSuppression)
+        if pendingToggleStart {
+            let primaryReleased = (event.typeRawValue == CGEventType.flagsChanged.rawValue
+                || event.typeRawValue == CGEventType.keyUp.rawValue)
+                && event.keycode == hotkey.keycode && !standardShortcutState.isPrimaryKeyDown
+            if primaryReleased {
+                pendingToggleStart = false
+                guard !active else {
+                    return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [])
+                }
+                guard canStartRecording else {
+                    return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [.rejectedBusyPress])
+                }
+                toggleActive = true
+                return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [.press])
+            }
+            let extraModifiers = event.flags.intersection(HOTKEY_SHORTCUT_MODIFIER_MASK)
+                .subtracting(hotkey.requiredModifiers.union(hotkey.modifierFlag ?? []))
+            if (event.typeRawValue == CGEventType.keyDown.rawValue && event.keycode != hotkey.keycode)
+                || (event.typeRawValue == CGEventType.flagsChanged.rawValue && !extraModifiers.isEmpty) {
+                pendingToggleStart = false
+                standardShortcutState.cancelEngagement(untilPrimaryRelease: true)
             }
         }
+        if pendingToggleFinish,
+           event.typeRawValue == CGEventType.flagsChanged.rawValue || event.typeRawValue == CGEventType.keyUp.rawValue,
+           event.keycode == hotkey.keycode,
+           !standardShortcutState.isPrimaryKeyDown {
+            pendingToggleFinish = false
+            let shouldFinish = toggleActive || isRecording
+            toggleActive = false
+            return HotkeyTransitionResult(suppress: shortcutResult.suppress,
+                                          actions: shouldFinish ? [.release] : [])
+        }
 
-        let shortcutResult = standardShortcutState.consume(event, shortcut: hotkey)
 
         switch triggerMode {
         case .hold:
@@ -4585,9 +4648,20 @@ private struct HotkeyTransitionState {
             guard shortcutResult.edge == .press else {
                 return shortcutResult.suppress ? .suppressOnly : .pass
             }
-            if toggleActive {
+            if toggleActive || isRecording {
+                let completionSharesKey = alternateCompletionEnabled
+                    && !hotkeyIsModifierPrefix(hotkey, of: enterHotkey)
+                    && hotkeyIsSameKeyPrefix(hotkey, of: enterHotkey)
+                if completionSharesKey || hotkeyIsSameKeyPrefix(hotkey, of: historyHotkey) {
+                    pendingToggleFinish = true
+                    return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [])
+                }
                 toggleActive = false
                 return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [.release])
+            }
+            if hotkeyIsSameKeyPrefix(hotkey, of: historyHotkey) {
+                pendingToggleStart = true
+                return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [])
             }
             // A press the app will reject (model loading, a
             // transcription in flight, terminating) must not flip the
@@ -4609,15 +4683,16 @@ private struct HotkeyTransitionState {
     }
 
     private mutating func transitionHistoryShortcut(
-        for event: HotkeyEventSnapshot,
-        isRecording: Bool,
-        historyHotkey: HotkeyChoice
+        _ shortcutResult: HotkeyShortcutResult,
+        triggerMode: TriggerMode
     ) -> HotkeyTransitionResult? {
-        let shortcutResult = historyShortcutState.consume(event, shortcut: historyHotkey)
         switch shortcutResult.edge {
         case .press:
-            standardShortcutState.reset()
-            enterShortcutState.reset()
+            if triggerMode == .toggle { standardShortcutState.cancelEngagement(untilPrimaryRelease: true) }
+            enterShortcutState.cancelEngagement()
+            enterShortcutClaimed = false
+            pendingToggleStart = false
+            pendingToggleFinish = false
             // Opening history does not cancel recording, including a queued start.
             return HotkeyTransitionResult(suppress: shortcutResult.suppress,
                                           actions: [.showHistory])
@@ -4629,20 +4704,28 @@ private struct HotkeyTransitionState {
     }
 
     private mutating func transitionEnterShortcut(
-        for event: HotkeyEventSnapshot,
-        isRecording: Bool,
-        enterHotkey: HotkeyChoice
+        _ shortcutResult: HotkeyShortcutResult,
+        isRecording: Bool
     ) -> HotkeyTransitionResult? {
-        guard isRecording || enterShortcutState.isEngaged else { return nil }
-        let shortcutResult = enterShortcutState.consume(event, shortcut: enterHotkey)
         switch shortcutResult.edge {
         case .press where isRecording:
-            standardShortcutState.reset()
+            standardShortcutState.cancelEngagement(untilPrimaryRelease: true)
+            pendingToggleStart = false
+            pendingToggleFinish = false
             toggleActive = false
-            return HotkeyTransitionResult(suppress: shortcutResult.suppress,
-                                          actions: [.releaseAlternate])
-        case .press, .release, .suppress:
-            return shortcutResult.suppress ? .suppressOnly : nil
+            enterShortcutClaimed = true
+            return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [.releaseAlternate])
+        case .press:
+            if pendingToggleStart { standardShortcutState.cancelEngagement(untilPrimaryRelease: true) }
+            pendingToggleStart = false
+            enterShortcutState.cancelEngagement()
+            return nil
+        case .release:
+            let claimed = enterShortcutClaimed
+            enterShortcutClaimed = false
+            return claimed && shortcutResult.suppress ? .suppressOnly : nil
+        case .suppress:
+            return enterShortcutClaimed && shortcutResult.suppress ? .suppressOnly : nil
         case .pass:
             return nil
         }
@@ -4653,10 +4736,13 @@ private struct HotkeyTransitionState {
         isRecording: Bool
     ) -> HotkeyTransitionResult {
         if event.typeRawValue == CGEventType.keyDown.rawValue {
+            if pendingToggleStart { standardShortcutState.cancelEngagement(untilPrimaryRelease: true) }
+            pendingToggleStart = false
             if event.isAutoRepeat, suppressEscapeKeyUp {
                 return .suppressOnly
             }
             guard isRecording else { return .pass }
+            pendingToggleFinish = false
             suppressEscapeKeyUp = true
             return event.isAutoRepeat
                 ? .suppressOnly
@@ -4676,8 +4762,10 @@ private struct HotkeyTransitionState {
 final class HotkeyListener {
 
     private var tap: CFMachPort?
+    var isListening: Bool { tap != nil }
     private var runLoopSource: CFRunLoopSource?
     private var transitionState = HotkeyTransitionState()
+    private var actionGeneration: UInt64 = 0
 
     /// User's current hotkey (set via Settings → Hotkey submenu).
     var hotkey: HotkeyChoice = hotkeyChoice(forKeycode: DEFAULT_HOTKEY_KEYCODE)
@@ -4765,6 +4853,7 @@ final class HotkeyListener {
         }
         tap = nil
         runLoopSource = nil
+        actionGeneration &+= 1
         transitionState.resetAll()
     }
 
@@ -4773,6 +4862,7 @@ final class HotkeyListener {
     func setHotkey(_ choice: HotkeyChoice) {
         guard choice != hotkey else { return }
         self.hotkey = choice
+        actionGeneration &+= 1
         self.transitionState.resetAll()
         log("HotkeyListener: hotkey changed → \(choice.name)")
     }
@@ -4780,6 +4870,7 @@ final class HotkeyListener {
     func setEnterHotkey(_ choice: HotkeyChoice) {
         guard choice != enterHotkey else { return }
         enterHotkey = choice
+        actionGeneration &+= 1
         transitionState.resetAll()
         log("HotkeyListener: alternate completion hotkey changed → \(choice.name)")
     }
@@ -4787,6 +4878,7 @@ final class HotkeyListener {
     func setAlternateCompletionEnabled(_ enabled: Bool) {
         guard enabled != alternateCompletionEnabled else { return }
         alternateCompletionEnabled = enabled
+        actionGeneration &+= 1
         transitionState.resetAll()
         log("HotkeyListener: alternate completion → \(enabled ? "enabled" : "disabled")")
     }
@@ -4794,6 +4886,7 @@ final class HotkeyListener {
     func setHistoryHotkey(_ choice: HotkeyChoice) {
         guard choice != historyHotkey else { return }
         historyHotkey = choice
+        actionGeneration &+= 1
         transitionState.resetAll()
         log("HotkeyListener: history hotkey changed → \(choice.name)")
     }
@@ -4802,14 +4895,17 @@ final class HotkeyListener {
         guard mode != triggerMode else { return }
         // Reset toggle state when switching modes so we don't get
         // stuck in mid-toggle from a previous session.
-        transitionState.resetToggleState()
+        actionGeneration &+= 1
+        transitionState.resetAll()
         triggerMode = mode
         log("HotkeyListener: trigger mode → \(mode.rawValue)")
     }
 
-    private func handleTapCallback(_ event: HotkeyEventSnapshot) -> Bool {
+    fileprivate func handleTapCallback(_ event: HotkeyEventSnapshot) -> Bool {
         if event.typeRawValue == CGEventType.tapDisabledByTimeout.rawValue
             || event.typeRawValue == CGEventType.tapDisabledByUserInput.rawValue {
+            actionGeneration &+= 1
+            transitionState.resetAll()
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
                 log("HotkeyListener: event tap re-enabled after \(event.typeRawValue)")
@@ -4832,9 +4928,11 @@ final class HotkeyListener {
     private func dispatchHotkeyActions(_ actions: [HotkeyTransitionAction]) {
         guard !actions.isEmpty else { return }
         let detectedAt = ProcessInfo.processInfo.systemUptime
+        let generation = actionGeneration
 
-        Task { @MainActor [weak self] in
-            self?.performHotkeyActions(actions, detectedAt: detectedAt)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.actionGeneration == generation else { return }
+            self.performHotkeyActions(actions, detectedAt: detectedAt)
         }
     }
 
@@ -5096,6 +5194,12 @@ private struct AudioSampleAccumulator {
         sampleCount = 0
     }
 
+    func snapshot() -> CapturedAudioSegments {
+        // Copy the segment references here, so appending in the tap never has to
+        // copy a shared outer array. The immutable PCM backing stores stay shared.
+        CapturedAudioSegments(segments: segments.map { $0 }, sampleCount: sampleCount)
+    }
+
     mutating func drain() -> CapturedAudioSegments {
         let captured = CapturedAudioSegments(segments: segments,
                                              sampleCount: sampleCount)
@@ -5171,27 +5275,10 @@ final class AudioCapture: @unchecked Sendable {
             return value
         }
 
-        var supportsVoiceProcessing: Bool {
-            func builtIn(_ device: AudioDeviceID?) -> Bool {
-                guard let device else { return false }
-                var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
-                                                         mScope: kAudioObjectPropertyScopeGlobal,
-                                                         mElement: kAudioObjectPropertyElementMain)
-                var value = UInt32(0)
-                var bytes = UInt32(MemoryLayout<UInt32>.size)
-                return AudioObjectGetPropertyData(device, &address, 0, nil, &bytes, &value) == noErr
-                    && value == kAudioDeviceTransportTypeBuiltIn
-            }
-            return input == Self.defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
-                && builtIn(input) && builtIn(output)
-        }
     }
     private var cachedCaptureRoute: CaptureRoute?
-    private var unavailableVoiceRoute: CaptureRoute?
     private var realtimeMeterNode: AVAudioSinkNode?
     private var realtimeMeter: RealtimeAudioMeter?
-    private var cuePlayerNode: AVAudioPlayerNode?
-    private var graphCueID: UUID?
     #if DEBUG
     private var capturePreparationFailureForTesting: Error?
 
@@ -5302,21 +5389,8 @@ final class AudioCapture: @unchecked Sendable {
         lock.unlock()
 
         do {
-            do {
-                engine.prepare()
-                try engine.start()
-            } catch {
-                guard input.isVoiceProcessingEnabled else { throw error }
-                unavailableVoiceRoute = cachedCaptureRoute
-                log("AudioCapture: voice processing unavailable on this route, retrying ordinary capture")
-                input.removeTap(onBus: 0)
-                resetEngineInstance()
-                input = prepareCaptureGraph(inputDevicePreference: inputDevicePreference)
-                _ = try installCaptureTap(on: input)
-                engine.prepare()
-                try engine.start()
-            }
-            if input.isVoiceProcessingEnabled { input.isVoiceProcessingAGCEnabled = false }
+            engine.prepare()
+            try engine.start()
         } catch {
             input.removeTap(onBus: 0)
             clearStoppedCaptureState()
@@ -5333,84 +5407,13 @@ final class AudioCapture: @unchecked Sendable {
     private func prepareCaptureGraph(inputDevicePreference: String) -> AVAudioInputNode {
         let route = CaptureRoute(preference: inputDevicePreference)
         if let cachedCaptureRoute, cachedCaptureRoute != route { resetEngineInstance() }
-        var input = engine.inputNode
+        let input = engine.inputNode
         guard cachedCaptureRoute == nil else { return input }
         if let selected = applyInputDevicePreference(inputDevicePreference, to: input) {
             waitForSelectedInputDevice(selected, on: input)
         }
-        if route.supportsVoiceProcessing, unavailableVoiceRoute != route {
-            do {
-                try input.setVoiceProcessingEnabled(true)
-                input.isVoiceProcessingAGCEnabled = false
-                input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
-                log("AudioCapture: system echo cancellation enabled, automatic gain disabled")
-            } catch {
-                unavailableVoiceRoute = route
-                resetEngineInstance()
-                input = engine.inputNode
-                if let selected = applyInputDevicePreference(inputDevicePreference, to: input) {
-                    waitForSelectedInputDevice(selected, on: input)
-                }
-                log("AudioCapture: ordinary capture retained after voice processing setup failed")
-            }
-        }
-        if input.isVoiceProcessingEnabled {
-            let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
-            let player = AVAudioPlayerNode()
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: format)
-            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
-            cuePlayerNode = player
-        }
         cachedCaptureRoute = route
         return input
-    }
-
-    fileprivate func playRecordingCue(_ cue: RecordingCueAudio, id: UUID, recording: UInt64,
-                                        presentedAt: TimeInterval?,
-                                        isCurrent: @escaping @Sendable () -> Bool,
-                                        completion: @escaping @Sendable (RecordingGraphCueResult) -> Void) {
-        recordingStartGroup.enter()
-        recordingStartQueue.async { [self] in
-            defer { recordingStartGroup.leave() }
-            guard isCurrent(), meterRecordingGeneration == recording else {
-                completion(.cancelled)
-                return
-            }
-            guard isEngineStarted, engine.isRunning, engine.inputNode.isVoiceProcessingEnabled,
-                  let player = cuePlayerNode else {
-                completion(.unavailable)
-                return
-            }
-            player.stop()
-            player.volume = 0.55
-            player.scheduleBuffer(cue.buffer)
-            let startedAt = ProcessInfo.processInfo.systemUptime
-            player.play()
-            guard isCurrent(), meterRecordingGeneration == recording else {
-                player.stop()
-                completion(.cancelled)
-                return
-            }
-            graphCueID = id
-            log(String(format: "recording cue: played=true duration=%.1f ms play_call=%.1f ms thread=capture_queue engine=shared",
-                       cue.duration * 1000, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000))
-            if let presentedAt {
-                log(String(format: "recording cue sync: presented_to_play=%.2f ms engine=shared",
-                           (startedAt - presentedAt) * 1000))
-            }
-            completion(.played)
-        }
-    }
-
-    fileprivate func cancelRecordingCue(_ id: UUID) {
-        recordingStartGroup.enter()
-        recordingStartQueue.async { [self] in
-            defer { recordingStartGroup.leave() }
-            guard graphCueID == id else { return }
-            cuePlayerNode?.stop()
-            graphCueID = nil
-        }
     }
 
     fileprivate func startRecording(inputDevicePreference: String = "",
@@ -5467,7 +5470,6 @@ final class AudioCapture: @unchecked Sendable {
             didInstallTap = true
             engine.prepare()
             try engine.start()
-            if input.isVoiceProcessingEnabled { input.isVoiceProcessingAGCEnabled = false }
             log("AudioCapture: graph recovered at \(inputFormat.sampleRate) Hz \(inputFormat.channelCount)ch")
             return true
         } catch {
@@ -5496,15 +5498,21 @@ final class AudioCapture: @unchecked Sendable {
         clearStoppedCaptureState()
 
         guard wasEngineStarted else { return }
-        cuePlayerNode?.stop()
-        graphCueID = nil
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         removeRealtimeMeter()
-        if engine.inputNode.isVoiceProcessingEnabled {
-            engine.reset()
-        } else {
-            resetEngineInstance()
+        resetEngineInstance()
+        log("AudioCapture: capture graph released")
+    }
+
+    fileprivate func verifyCaptureGraphReleased() throws {
+        recordingStartGroup.wait()
+        try recordingStartQueue.sync {
+            guard !isEngineStarted, !isRunning, !engine.isRunning,
+                  cachedCaptureRoute == nil, !engine.inputNode.isVoiceProcessingEnabled,
+                  realtimeMeterNode == nil, realtimeMeter == nil else {
+                throw localSpeechError("Stopped capture retained its audio processing graph")
+            }
         }
     }
 
@@ -5536,8 +5544,6 @@ final class AudioCapture: @unchecked Sendable {
     private func resetEngineInstance() {
         engine.stop()
         removeRealtimeMeter()
-        cuePlayerNode = nil
-        graphCueID = nil
         engine.reset()
         engine = AVAudioEngine()
         cachedCaptureRoute = nil
@@ -5587,6 +5593,13 @@ final class AudioCapture: @unchecked Sendable {
     }
 
     /// Stops recording, flushes its crash-recovery journal, and returns the captured samples.
+    fileprivate func recognitionSnapshot(minimumSamples: Int) -> CapturedAudioSegments? {
+        lock.withLock {
+            guard _isRunning, samples.sampleCount >= minimumSamples else { return nil }
+            return samples.snapshot()
+        }
+    }
+
     fileprivate func endRecording() -> CapturedRecording {
         let startedAt = ProcessInfo.processInfo.systemUptime
         lock.lock()
@@ -5617,7 +5630,8 @@ final class AudioCapture: @unchecked Sendable {
 
     func latestRecordingLevelSnapshot(forNotch: Bool = false) -> (level: Float, sequence: UInt64) {
         lock.lock(); defer { lock.unlock() }
-        if _isRunning, let realtimeMeter {
+        let cueActive = cueMeterWindow.map { ProcessInfo.processInfo.systemUptime < $0.end } ?? false
+        if _isRunning, let realtimeMeter, !cueActive {
             let value = realtimeMeter.snapshot(forNotch: forNotch)
             return (value.level, value.sequence)
         }
@@ -5656,7 +5670,7 @@ final class AudioCapture: @unchecked Sendable {
             let value = realtimeMeter.snapshot()
             let time = ProcessInfo.processInfo.systemUptime
             let active = cueMeterWindow.map { time >= $0.start && time < $0.end } ?? false
-            return (value.rms, value.rms, active ? 1 : 0)
+            return active ? latestMeterDiagnostic : (value.rms, value.rms, 0)
         }
         return latestMeterDiagnostic
     }
@@ -5684,6 +5698,16 @@ final class AudioCapture: @unchecked Sendable {
                 throw localSpeechError("Realtime meter delayed or frequency-cut a voiced sound during startup")
             }
             previous = value.sequence
+        }
+        let cueGeneration = direct.meterRecordingGeneration!
+        let cueID = direct.beginStartCueMeterSuppression(duration: 1, generation: cueGeneration)!
+        direct.latestNotchLevel = 0.125
+        guard direct.latestRecordingLevelSnapshot(forNotch: true).level == 0.125 else {
+            throw localSpeechError("Start cue bypassed the visual-only filtered meter")
+        }
+        direct.cancelStartCueMeterSuppression(cueID)
+        guard direct.latestRecordingLevelSnapshot(forNotch: true).level > 0.3 else {
+            throw localSpeechError("Visual cue filtering did not restore the realtime meter")
         }
         _ = direct.endRecording()
         guard direct.latestRecordingLevelSnapshot(forNotch: true).level == 0 else {
@@ -5769,9 +5793,7 @@ final class AudioCapture: @unchecked Sendable {
         // that stale output format to installTap raises an Objective-C
         // exception instead of returning an error. The input-scope format is
         // the actual hardware stream delivered by the selected device.
-        let inputFormat = input.isVoiceProcessingEnabled
-            ? AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
-            : input.inputFormat(forBus: 0)
+        let inputFormat = input.inputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw NSError(
                 domain: "SuperDictate.AudioCapture",
@@ -5812,8 +5834,8 @@ final class AudioCapture: @unchecked Sendable {
         lock.unlock()
 
         let outputFormat = input.outputFormat(forBus: 0)
-        let canMeterDirectly = input.isVoiceProcessingEnabled
-            || (outputFormat.sampleRate == inputFormat.sampleRate && outputFormat.channelCount == inputFormat.channelCount)
+        let canMeterDirectly = outputFormat.sampleRate == inputFormat.sampleRate
+            && outputFormat.channelCount == inputFormat.channelCount
         if inputFormat.commonFormat == .pcmFormatFloat32, canMeterDirectly {
             let meter = RealtimeAudioMeter()
             meter.setActive(isRunning)
@@ -5828,7 +5850,7 @@ final class AudioCapture: @unchecked Sendable {
             lock.lock()
             realtimeMeter = meter
             lock.unlock()
-            log("AudioCapture: realtime meter enabled at \(sampleRate) Hz, no startup tone frequency cut")
+            log("AudioCapture: realtime meter enabled at \(sampleRate) Hz, raw capture, cue filtering is visual only")
         }
 
         // Capture targetFormat by value into the closure. self is weak so
@@ -6069,7 +6091,7 @@ private final class AudioConverterInputProvider: @unchecked Sendable {
 
 // MARK: - Transcription worker
 //
-// Owns the FluidAudio AsrManager. The Apple Neural Engine doesn't
+// Owns the FluidAudio managers. The Apple Neural Engine doesn't
 // tolerate concurrent inference calls against the same compiled
 // CoreML graph — but the actor alone does NOT keep that contract.
 // Actors are reentrant at suspension points: while
@@ -6081,9 +6103,37 @@ private final class AudioConverterInputProvider: @unchecked Sendable {
 // ever break: it refuses (and, in DEBUG, asserts on) a re-entrant
 // call instead of corrupting ANE state.
 
+private enum DictationWindows {
+    static let capacity = 32
+    static let firstSeconds = 16
+    static let stepSeconds = 13
+
+    // The LRU includes obsolete versions of the last, still growing window.
+    // Each pass touches the full active prefix, keeping it ahead of stale tails.
+    // Count only this pass and reserve two slots for the next window and tail.
+    static func canExtend(from before: BatchWindowReuseContext.Statistics,
+                          to after: BatchWindowReuseContext.Statistics) -> Bool {
+        let windows = (after.hits - before.hits) + (after.misses - before.misses)
+        return windows > 0 && windows < capacity - 2
+    }
+}
+
 private enum LoadedSpeechEngine {
-    case parakeetV3(AsrManager)
+    case parakeet(dictation: AsrManager, files: AsrManager)
     case experimental(LocalSpeechWorker)
+    #if APP_STORE
+    case nativeWhisper(NativeWhisperEngine)
+    #endif
+
+    static func parakeet(models: AsrModels) -> Self {
+        // Share the loaded Core ML weights. Gap probes can fill the window
+        // cache with retries on speech with pauses, delaying Stop by seconds.
+        // All dictation passes (including prefetch) use the same manager.
+        .parakeet(
+            dictation: AsrManager(config: ASRConfig(seamGapRepair: false), models: models),
+            files: AsrManager(config: .default, models: models)
+        )
+    }
 }
 
 private struct TranscriptionWorkerResult: Sendable {
@@ -6116,9 +6166,33 @@ actor TranscriptionWorker {
     /// Reentrancy backstop — see the comment above. True for the full
     /// duration of transcribe(), including across its await.
     private var inFlight = false
+    // At most one speculative decode. Final/file requests claim inFlight before
+    // waiting for it, so they cannot race the same Core ML graph at an await.
+    private var prefetch: Task<Bool, Never>?
+
+    fileprivate func prepareWindows(_ snapshot: CapturedAudioSegments,
+                                    language: Language?, reuse: BatchWindowReuseContext) async -> Bool {
+        guard ready, !Task.isCancelled, !inFlight, prefetch == nil,
+              case .parakeet(dictation: let asr, files: _) = engine else { return false }
+        let job = Task.detached(priority: .utility) {
+            do {
+                var decoder = try TdtDecoderState()
+                // Never publish speculative text. Only the exact-window cache survives.
+                _ = try await asr.transcribe(snapshot.flattened(), decoderState: &decoder,
+                                             language: language, reuse: reuse)
+                return true
+            } catch {
+                log("ASR: window prefetch failed; using final transcription")
+                return false
+            }
+        }
+        prefetch = job
+        defer { prefetch = nil }
+        return await job.value
+    }
 
     func load(profile requestedProfile: SpeechModelProfile,
-              progressHandler: DownloadUtils.ProgressHandler? = nil) async throws {
+              progressHandler: ProgressHandler? = nil) async throws {
         let profile = requestedProfile.productionProfile
         if requestedProfile != profile {
             log("ASR: ignoring unsupported speech model \(requestedProfile.shortName); using \(profile.shortName)")
@@ -6132,6 +6206,29 @@ actor TranscriptionWorker {
             await unload()
         }
 
+        #if APP_STORE
+        if profile.isNativeWhisper {
+            let worker = NativeWhisperEngine()
+            try await worker.load(profile: profile)
+            engine = .nativeWhisper(worker)
+            loadedProfile = profile
+            ready = true
+            return
+        }
+        #endif
+        if profile == .parakeetUltra {
+            let start = ProcessInfo.processInfo.systemUptime
+            guard NativeSpeechModels.isInstalled(profile) else {
+                throw localSpeechError("Download Parakeet Ultra in Settings before selecting it.")
+            }
+            try NativeSpeechModels.verify(profile)
+            let models = try AsrModels.loadLocal(from: NativeSpeechModels.directory(profile), version: .ultra)
+            engine = .parakeet(models: models)
+            loadedProfile = profile
+            ready = true
+            log("ASR: Parakeet Ultra ready in \(millisecondsLabel(ProcessInfo.processInfo.systemUptime - start))")
+            return
+        }
         if profile.isExperimental {
             let worker = LocalSpeechWorker(profile: profile)
             try await worker.start()
@@ -6146,13 +6243,13 @@ actor TranscriptionWorker {
             log("ASR: downloading + verifying + loading \(profile.shortName) CoreML weights…")
         }
         let t0 = Date()
-        engine = .parakeetV3(try await loadParakeetV3(progressHandler: progressHandler))
+        engine = .parakeet(models: try await loadParakeetV3(progressHandler: progressHandler))
         loadedProfile = profile
         ready = true
         log("ASR: \(profile.shortName) ready in \(String(format: "%.2f", Date().timeIntervalSince(t0))) s")
     }
 
-    private func loadParakeetV3(progressHandler: DownloadUtils.ProgressHandler?) async throws -> AsrManager {
+    private func loadParakeetV3(progressHandler: ProgressHandler?) async throws -> AsrModels {
         if !speechModelCacheExists(for: .multilingualV3) {
             try assertSufficientDiskSpaceForSpeechModelDownload(profile: .multilingualV3)
         }
@@ -6168,16 +6265,15 @@ actor TranscriptionWorker {
                                                           progressHandler: progressHandler)
             try ModelIntegrity.verifyParakeetV3Model(at: modelDirectory)
         }
-        let models = try await AsrModels.load(from: modelDirectory,
-                                              version: .v3,
-                                              progressHandler: progressHandler)
-        return AsrManager(config: .default, models: models)
+        return try await AsrModels.load(from: modelDirectory,
+                                        version: .v3,
+                                        progressHandler: progressHandler)
     }
 
     fileprivate func transcribe(samples: [Float],
                                language: Language? = nil,
-                               requestedAt: TimeInterval) async throws -> TranscriptionWorkerResult {
-        let workerEnteredAt = ProcessInfo.processInfo.systemUptime
+                               requestedAt: TimeInterval,
+                               reuse: BatchWindowReuseContext? = nil) async throws -> TranscriptionWorkerResult {
         guard let engine else { throw NSError(domain: "Parakey", code: -2) }
         guard !inFlight else {
             log("ASR: transcribe re-entered while another transcription is in flight — refusing (ParakeyApp.isBusy should make this impossible)")
@@ -6186,6 +6282,8 @@ actor TranscriptionWorker {
         }
         inFlight = true
         defer { inFlight = false }
+        _ = await prefetch?.value
+        let workerEnteredAt = ProcessInfo.processInfo.systemUptime
         switch engine {
         case .experimental(let worker):
             let started = ProcessInfo.processInfo.systemUptime
@@ -6194,11 +6292,34 @@ actor TranscriptionWorker {
             return TranscriptionWorkerResult(text: text, workerQueueSeconds: workerEnteredAt - requestedAt,
                                              decoderPreparationSeconds: 0, fluidCallSeconds: elapsed,
                                              fluidProcessingSeconds: elapsed)
-        case .parakeetV3(let asr):
+        #if APP_STORE
+        case .nativeWhisper(let worker):
+            let started = ProcessInfo.processInfo.systemUptime
+            let text = try await worker.transcribe(samples: samples, language: language?.rawValue)
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            return TranscriptionWorkerResult(text: text, workerQueueSeconds: workerEnteredAt - requestedAt,
+                decoderPreparationSeconds: 0, fluidCallSeconds: elapsed, fluidProcessingSeconds: elapsed)
+        #endif
+        case .parakeet(dictation: let asr, files: _):
             let decoderPreparationStartedAt = ProcessInfo.processInfo.systemUptime
             var state = try TdtDecoderState()
             let fluidCallStartedAt = ProcessInfo.processInfo.systemUptime
-            let result = try await asr.transcribe(samples, decoderState: &state, language: language)
+            let before = await reuse?.statistics()
+            let result: ASRResult
+            if let reuse, let before, before.entries > 0 {
+                do {
+                    result = try await asr.transcribe(samples, decoderState: &state, language: language, reuse: reuse)
+                } catch {
+                    try Task.checkCancellation()
+                    log("ASR: cached final pass failed; retrying without reuse")
+                    var fresh = try TdtDecoderState()
+                    result = try await asr.transcribe(samples, decoderState: &fresh, language: language)
+                }
+                let after = await reuse.statistics()
+                log("ASR: final windows reused=\(after.hits - before.hits) decoded=\(after.misses - before.misses) cached_bytes=\(before.pcmBytes)")
+            } else {
+                result = try await asr.transcribe(samples, decoderState: &state, language: language)
+            }
             let fluidCallCompletedAt = ProcessInfo.processInfo.systemUptime
             return TranscriptionWorkerResult(
                 text: result.text,
@@ -6214,7 +6335,6 @@ actor TranscriptionWorker {
                                 language: Language? = nil,
                                 requestedAt: TimeInterval,
                                 progressHandler: @escaping @Sendable (Double) -> Void) async throws -> TranscriptionWorkerResult {
-        let workerEnteredAt = ProcessInfo.processInfo.systemUptime
         guard let engine else { throw NSError(domain: "Parakey", code: -2) }
         guard !inFlight else {
             log("ASR: file transcription re-entered while inference is in flight — refusing")
@@ -6223,6 +6343,8 @@ actor TranscriptionWorker {
         }
         inFlight = true
         defer { inFlight = false }
+        _ = await prefetch?.value
+        let workerEnteredAt = ProcessInfo.processInfo.systemUptime
 
         switch engine {
         case .experimental(let worker):
@@ -6234,7 +6356,16 @@ actor TranscriptionWorker {
             return TranscriptionWorkerResult(text: text, workerQueueSeconds: workerEnteredAt - requestedAt,
                                              decoderPreparationSeconds: 0, fluidCallSeconds: elapsed,
                                              fluidProcessingSeconds: elapsed)
-        case .parakeetV3(let asr):
+        #if APP_STORE
+        case .nativeWhisper(let worker):
+            let started = ProcessInfo.processInfo.systemUptime
+            let samples = try AudioConverter().resampleAudioFile(fileURL)
+            let text = try await worker.transcribe(samples: samples, language: language?.rawValue, progress: progressHandler)
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            return TranscriptionWorkerResult(text: text, workerQueueSeconds: workerEnteredAt - requestedAt,
+                decoderPreparationSeconds: 0, fluidCallSeconds: elapsed, fluidProcessingSeconds: elapsed)
+        #endif
+        case .parakeet(dictation: _, files: let asr):
             let audioFile = try AVAudioFile(forReading: fileURL)
             let duration = audioFile.processingFormat.sampleRate > 0
                 ? Double(audioFile.length) / audioFile.processingFormat.sampleRate
@@ -6274,6 +6405,15 @@ actor TranscriptionWorker {
     }
 
     func warmUp() async throws -> ASRTimingBreakdown {
+        #if APP_STORE
+        if case .nativeWhisper(let worker) = engine {
+            let started = ProcessInfo.processInfo.systemUptime
+            try await worker.warmUp()
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            return ASRTimingBreakdown(totalSeconds: elapsed, workerQueueSeconds: 0,
+                decoderPreparationSeconds: 0, fluidCallSeconds: elapsed, fluidProcessingSeconds: elapsed)
+        }
+        #endif
         if case .experimental = engine {
             return ASRTimingBreakdown(totalSeconds: 0, workerQueueSeconds: 0,
                                      decoderPreparationSeconds: 0, fluidCallSeconds: 0,
@@ -6291,10 +6431,14 @@ actor TranscriptionWorker {
     }
 
     func unload() async {
+        ready = false
+        _ = await prefetch?.value
+        #if APP_STORE
+        if case .nativeWhisper(let worker) = engine { await worker.unload() }
+        #endif
         if case .experimental(let worker) = engine { await worker.stop() }
         engine = nil
         loadedProfile = nil
-        ready = false
         log("ASR: unloaded")
     }
 }
@@ -6703,6 +6847,7 @@ enum AICleanupService {
     /// sanitized corrected text. Throws on any failure — the caller must
     /// fall back to the pre-AI transcript.
     static func clean(text: String, language: DictationLanguage) async throws -> String {
+        guard AppDistribution.allowsAICleanup else { throw AICleanupError.unexpectedResponse }
         let settings = Settings.shared
         guard let apiKey = AIKeyStore.read(), !apiKey.isEmpty else {
             throw AICleanupError.noAPIKey
@@ -6747,6 +6892,7 @@ enum AICleanupService {
     static func probeModels(baseURL: String,
                             apiKey: String,
                             model: String) async -> Result<Void, AICleanupError> {
+        guard AppDistribution.allowsAICleanup else { return .failure(.unexpectedResponse) }
         guard let base = normalizedBaseURL(baseURL),
               let url = URL(string: base + "/models") else {
             return .failure(.unexpectedResponse)
@@ -7089,7 +7235,7 @@ private func processedDictationText(rawTranscript: String,
                                     language: DictationLanguage = .auto,
                                     modelProfile: SpeechModelProfile = .productionDefault) -> DictationTextProcessingResult {
     let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-    let repaired = SpeechModelTextRepair.apply(to: trimmed, language: modelProfile.isExperimental ? .english : language)
+    let repaired = SpeechModelTextRepair.apply(to: trimmed, language: modelProfile.isParakeet ? language : .english)
     let corrected = TranscriptCorrector.apply(to: repaired, corrections: corrections)
 
     let textAfterFillers: String
@@ -7130,7 +7276,7 @@ func pastedText(from correctedTranscript: String, suffix: PasteSuffix) -> String
     }
 }
 
-func speechModelStartupStatusTitle(_ progress: DownloadUtils.DownloadProgress) -> String {
+func speechModelStartupStatusTitle(_ progress: DownloadProgress) -> String {
     switch progress.phase {
     case .listing:
         return "Checking speech model files…"
@@ -7144,7 +7290,7 @@ func speechModelStartupStatusTitle(_ progress: DownloadUtils.DownloadProgress) -
     }
 }
 
-func speechModelStartupProgressValue(_ progress: DownloadUtils.DownloadProgress) -> Double? {
+func speechModelStartupProgressValue(_ progress: DownloadProgress) -> Double? {
     switch progress.phase {
     case .downloading(_, let totalFiles):
         guard totalFiles > 0 else { return nil }
@@ -7155,7 +7301,7 @@ func speechModelStartupProgressValue(_ progress: DownloadUtils.DownloadProgress)
     }
 }
 
-func speechModelStartupPhaseName(_ progress: DownloadUtils.DownloadProgress) -> String {
+func speechModelStartupPhaseName(_ progress: DownloadProgress) -> String {
     switch progress.phase {
     case .listing:
         return "listing"
@@ -7195,7 +7341,7 @@ final class SpeechModelProgressTracker: @unchecked Sendable {
     private var lastDispatchTime: TimeInterval?
     private let lock = NSLock()
 
-    func consume(_ progress: DownloadUtils.DownloadProgress,
+    func consume(_ progress: DownloadProgress,
                  totalBytes: Int64,
                  now suppliedNow: TimeInterval? = nil) -> SpeechModelProgressUpdate {
         lock.lock()
@@ -7437,6 +7583,11 @@ private enum FocusedInsertionTargetLocator {
     }
 
     static func query(context: InsertionTargetQueryContext) -> FocusedInsertionTargetQueryResult {
+        #if APP_STORE
+        return result(context: context, focusedWindowFrame: nil, focusedWindowToken: 0,
+            target: nil, detail: "Field inspection is unavailable in the App Sandbox",
+            startedAt: ProcessInfo.processInfo.systemUptime)
+        #else
         let startedAt = ProcessInfo.processInfo.systemUptime
         let deadline = startedAt + queryBudget
         guard AXIsProcessTrusted() else {
@@ -7538,6 +7689,7 @@ private enum FocusedInsertionTargetLocator {
                       target: nil,
                       detail: "focusedError=\(focusedResult.error.rawValue), focused=\(focusedRole), scanned=\(scannedCount), budgetExpired=\(budgetExpired)",
                       startedAt: startedAt)
+        #endif
     }
 
     private static func result(context: InsertionTargetQueryContext,
@@ -8074,73 +8226,120 @@ enum TextInserter {
     }
 }
 
+private enum DictationReturn {
+    // The preference is a minimum interval from dispatch. For applications
+    // without readable content, keep the conservative compatibility delay.
+    static func remaining(configuredMS: Int, elapsed: TimeInterval, verified: Bool) -> TimeInterval {
+        let minimum = verified ? configuredMS : max(configuredMS, 300)
+        return max(0, Double(minimum) / 1000 - elapsed)
+    }
+
+    static func containsInsertion(initial: String, current: String, inserted: String) -> Bool {
+        guard !inserted.isEmpty, current != initial else { return false }
+        // Direct Unicode input arrives as a series of events. A first change
+        // alone does not mean the last event has reached the editor.
+        guard current.contains(inserted) else { return false }
+        if !initial.contains(inserted) { return true }
+        return current.components(separatedBy: inserted).count > initial.components(separatedBy: inserted).count
+    }
+}
+
 @MainActor
 private final class FocusedTextChangeObserver {
     private static let messagingTimeout: Float = 0.3
     private let applicationPID: pid_t
-    private let initialValue: String
+    private let field: AXUIElement
+    private let initialValue: String?
+    private let initialSelection: CFRange?
 
-    private init(applicationPID: pid_t, initialValue: String) {
+    private init(applicationPID: pid_t, field: AXUIElement) {
         self.applicationPID = applicationPID
-        self.initialValue = initialValue
+        self.field = field
+        initialValue = Self.textValue(field)
+        initialSelection = Self.selection(field)
     }
 
-    static func capture() -> FocusedTextChangeObserver? {
-        guard AXIsProcessTrusted(),
-              let application = NSWorkspace.shared.frontmostApplication else {
-            return nil
-        }
-        guard let value = focusedTextValue(applicationPID: application.processIdentifier) else {
-            return nil
-        }
-        return FocusedTextChangeObserver(
-            applicationPID: application.processIdentifier,
-            initialValue: value
-        )
+    static func capture(for pid: pid_t?) -> FocusedTextChangeObserver? {
+        #if APP_STORE
+        return nil
+        #else
+        guard let pid, AXIsProcessTrusted(), let field = focusedField(applicationPID: pid) else { return nil }
+        return FocusedTextChangeObserver(applicationPID: pid, field: field)
+        #endif
     }
 
-    func waitForChange(timeout: TimeInterval) async -> Bool {
-        let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
+    var stillFocused: Bool {
+        guard let current = Self.focusedField(applicationPID: applicationPID) else { return false }
+        return CFEqual(current, field)
+    }
+
+    // Some editors expose the selected range and text at that range even
+    // when the field's complete AXValue isn't available.
+    private func confirmedRange(_ inserted: String) -> Bool {
+        guard let start = initialSelection, let end = Self.selection(field),
+              end.length == 0, end.location >= start.location,
+              end.location - start.location == inserted.utf16.count else { return false }
+        var range = CFRange(location: start.location, length: end.location - start.location)
+        guard let parameter = AXValueCreate(.cfRange, &range) else { return false }
+        var raw: CFTypeRef?
+        return AXUIElementCopyParameterizedAttributeValue(
+            field, kAXStringForRangeParameterizedAttribute as CFString, parameter, &raw
+        ) == .success && raw as? String == inserted
+    }
+
+    enum Result: String { case verified, unavailable, failed }
+
+    func waitForInsertion(_ inserted: String, dispatchedAt: TimeInterval) async -> Result {
+        if initialValue == nil && initialSelection == nil { return .unavailable }
+        let deadline = dispatchedAt + (initialValue == nil ? 0.3 : 2)
         while ProcessInfo.processInfo.systemUptime < deadline {
-            if let currentValue = Self.focusedTextValue(applicationPID: applicationPID),
-               currentValue != initialValue {
-                log("text field content changed after insertion")
-                return true
+            guard !Task.isCancelled,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == applicationPID else { return .failed }
+            if let initialValue {
+                if let current = Self.textValue(field), current != initialValue,
+                   DictationReturn.containsInsertion(initial: initialValue, current: current, inserted: inserted)
+                    || confirmedRange(inserted) {
+                    return .verified
+                }
+            } else if confirmedRange(inserted) {
+                return .verified
             }
-            do {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            } catch {
-                break
-            }
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return .failed }
         }
-        log("text field content did not change after insertion")
-        return false
+        // Never take the blind fallback if we can see a partial insertion.
+        if initialValue != nil { return .failed }
+        if let start = initialSelection, let end = Self.selection(field),
+           end.location > start.location, end.location - start.location < inserted.utf16.count {
+            return .failed
+        }
+        return .unavailable
     }
 
-    private static func focusedTextValue(applicationPID: pid_t) -> String? {
+    private static func focusedField(applicationPID: pid_t) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(applicationPID)
         AXUIElementSetMessagingTimeout(appElement, messagingTimeout)
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            appElement,
-            kAXFocusedUIElementAttribute as CFString,
-            &raw
-        ) == .success,
-        let raw,
-        CFGetTypeID(raw) == AXUIElementGetTypeID() else {
-            return nil
-        }
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
         let focused = unsafeDowncast(raw, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(focused, messagingTimeout)
-        var valueRaw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            focused,
-            kAXValueAttribute as CFString,
-            &valueRaw
-        ) == .success else {
-            return nil
-        }
-        return valueRaw as? String
+        return focused
+    }
+
+    private static func textValue(_ element: AXUIElement) -> String? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &raw) == .success else { return nil }
+        return raw as? String
+    }
+
+    private static func selection(_ element: AXUIElement) -> CFRange? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(unsafeDowncast(raw, to: AXValue.self), .cfRange, &range),
+              range.location >= 0, range.length >= 0 else { return nil }
+        return range
     }
 }
 
@@ -8455,6 +8654,9 @@ enum SystemAudio {
     /// nil = the query itself failed, as opposed to a definitive
     /// muted/unmuted answer.
     static func mutedState() -> Bool? {
+        #if APP_STORE
+        return nil
+        #else
         var err: NSDictionary?
         guard let script = NSAppleScript(source: "output muted of (get volume settings)") else {
             return nil
@@ -8462,11 +8664,15 @@ enum SystemAudio {
         let result = script.executeAndReturnError(&err)
         guard err == nil else { return nil }
         return result.booleanValue
+        #endif
     }
 
     static func isMuted() -> Bool { mutedState() == true }
 
     static func mute() -> SystemAudioMuteCommandOutcome {
+        #if APP_STORE
+        return systemAudioMuteCommandOutcome(commandSucceeded: false, verifiedMuted: nil)
+        #else
         guard let script = NSAppleScript(source: "set volume with output muted") else {
             return systemAudioMuteCommandOutcome(commandSucceeded: false, verifiedMuted: nil)
         }
@@ -8474,16 +8680,21 @@ enum SystemAudio {
         script.executeAndReturnError(&err)
         return systemAudioMuteCommandOutcome(commandSucceeded: err == nil,
                                              verifiedMuted: mutedState())
+        #endif
     }
 
     @discardableResult
     static func unmute() -> Bool {
+        #if APP_STORE
+        return false
+        #else
         var err: NSDictionary?
         _ = NSAppleScript(source: "set volume without output muted")?.executeAndReturnError(&err)
         // A failed verification counts as "not unmuted": the caller
         // keeps the recovery marker + watchdog armed and retries
         // later, which is the safe direction.
         return err == nil && mutedState() == false
+        #endif
     }
 
     // Async wrappers — see the threading note above. Completions hop
@@ -8662,28 +8873,6 @@ private func systemAudioMuteWatchdogScript() -> String {
 // successful paste, Basso when a dictation is dropped. Loaded from
 // /System/Library/Sounds so we don't have to bundle audio resources.
 
-fileprivate enum RecordingGraphCueResult: Sendable {
-    case played
-    case unavailable
-    case cancelled
-}
-
-fileprivate final class RecordingCueAudio: @unchecked Sendable {
-    let buffer: AVAudioPCMBuffer
-    var duration: TimeInterval { Double(buffer.frameLength) / buffer.format.sampleRate }
-
-    init?(url: URL) {
-        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false),
-              file.processingFormat.sampleRate == 48000, file.processingFormat.channelCount == 2,
-              file.length > 0, file.length <= Int64(UInt32.max),
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) else {
-            return nil
-        }
-        do { try file.read(into: buffer) } catch { return nil }
-        self.buffer = buffer
-    }
-}
-
 private final class RecordingStartCueRequest: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false
@@ -8702,9 +8891,6 @@ private final class RecordingStartCuePlayer: @unchecked Sendable {
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var player: AVAudioPlayer?
-    private var cueAudio: RecordingCueAudio?
-    private weak var graphCapture: AudioCapture?
-    private var graphCueID: UUID?
     private var isTonalSiriCue = false
     private weak var meteredCapture: AudioCapture?
     private var meterSuppressionID: UUID?
@@ -8715,17 +8901,21 @@ private final class RecordingStartCuePlayer: @unchecked Sendable {
 
     private func prepareOnQueue() {
         guard player == nil else { return }
-        for path in [
+        #if APP_STORE
+        let paths = [Bundle.main.url(forResource: "store-recording-start", withExtension: "wav")?.path].compactMap { $0 }
+        #else
+        let paths = [
             "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/siri/jbl_begin_short.caf",
             "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/siri/jbl_begin.caf",
             "/System/Library/Sounds/Tink.aiff"
-        ] {
+        ]
+        #endif
+        for path in paths {
             if let sound = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: path)) {
                 sound.volume = 0.55
                 if sound.prepareToPlay() {
                     player = sound
-                    cueAudio = RecordingCueAudio(url: URL(fileURLWithPath: path))
-                    isTonalSiriCue = path.hasSuffix("/jbl_begin_short.caf")
+                    isTonalSiriCue = path.hasSuffix("/jbl_begin_short.caf") || AppDistribution.isAppStore
                     return
                 }
             }
@@ -8756,48 +8946,13 @@ private final class RecordingStartCuePlayer: @unchecked Sendable {
                     return
                 }
                 guard isCurrent(token) else { return }
-                if let cueAudio, let capture, let captureGeneration {
-                    let id = UUID()
-                    graphCapture = capture
-                    graphCueID = id
-                    capture.playRecordingCue(cueAudio, id: id, recording: captureGeneration,
-                                              presentedAt: presentedAt, isCurrent: { [self] in isCurrent(token) }) { [self] result in
-                        queue.async { [self] in
-                            guard isCurrent(token) else {
-                                capture.cancelRecordingCue(id)
-                                return
-                            }
-                            switch result {
-                            case .played:
-                                if isTonalSiriCue {
-                                    meterSuppressionID = capture.beginStartCueMeterSuppression(duration: cueAudio.duration,
-                                                                                               generation: captureGeneration)
-                                    meteredCapture = capture
-                                }
-                                deliver(cueAudio.duration, token: token, completion: completion)
-                            case .unavailable:
-                                graphCapture = nil
-                                graphCueID = nil
-                                if let player = self.player {
-                                    playFallbackOnQueue(player, capture: capture, captureGeneration: captureGeneration,
-                                                        presentedAt: presentedAt, token: token, completion: completion)
-                                } else {
-                                    deliver(0, token: token, completion: completion)
-                                }
-                            case .cancelled:
-                                break
-                            }
-                        }
-                    }
-                    return
-                }
-                playFallbackOnQueue(player, capture: capture, captureGeneration: captureGeneration,
+                playOnQueue(player, capture: capture, captureGeneration: captureGeneration,
                                     presentedAt: presentedAt, token: token, completion: completion)
             }
         }
     }
 
-    private func playFallbackOnQueue(_ player: AVAudioPlayer, capture: AudioCapture?, captureGeneration: UInt64?,
+    private func playOnQueue(_ player: AVAudioPlayer, capture: AudioCapture?, captureGeneration: UInt64?,
                                       presentedAt: TimeInterval?, token: UInt64,
                                       completion: @escaping @MainActor @Sendable (TimeInterval) -> Void) {
         guard isCurrent(token) else { return }
@@ -8845,9 +9000,6 @@ private final class RecordingStartCuePlayer: @unchecked Sendable {
     }
 
     private func clearMeterSuppression() {
-        if let graphCueID { graphCapture?.cancelRecordingCue(graphCueID) }
-        graphCapture = nil
-        graphCueID = nil
         if let meterSuppressionID { meteredCapture?.cancelStartCueMeterSuppression(meterSuppressionID) }
         meterSuppressionID = nil
         meteredCapture = nil
@@ -8864,7 +9016,7 @@ private final class RecordingStartCuePlayer: @unchecked Sendable {
 enum Sounds {
     private static let start = RecordingStartCuePlayer()
     private static let done: AVAudioPlayer? = {
-        let resource = Bundle.main.url(forResource: "recording-done", withExtension: "wav")
+        let resource = Bundle.main.url(forResource: AppDistribution.isAppStore ? "store-recording-done" : "recording-done", withExtension: "wav")
         let url = resource ?? URL(fileURLWithPath: "/System/Library/Sounds/Pop.aiff")
         guard let sound = try? AVAudioPlayer(contentsOf: url) else { return nil }
         sound.volume = resource == nil ? 0.45 : 1
@@ -8894,21 +9046,14 @@ enum Sounds {
     static func playDone() { done?.pause(); done?.currentTime = 0; done?.play() }
     @MainActor
     static func playDone(alongside animation: @escaping @MainActor @Sendable () -> Void) {
-        guard let done else { animation(); return }
-        done.pause()
-        done.currentTime = 0
-        let requestedAt = ProcessInfo.processInfo.systemUptime
-        let lead: TimeInterval = 0.12
-        let scheduledAt = requestedAt + lead
-        guard done.play(atTime: done.deviceCurrentTime + lead) else { animation(); return }
-        let remaining = max(0, scheduledAt - ProcessInfo.processInfo.systemUptime)
-        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: animation)
+        playDone()
+        animation()
     }
     static func playError() { error?.stop(); error?.play() }
 
     @MainActor
     static func diagnoseCompletionSound() throws {
-        guard let url = Bundle.main.url(forResource: "recording-done", withExtension: "wav"),
+        guard let url = Bundle.main.url(forResource: AppDistribution.isAppStore ? "store-recording-done" : "recording-done", withExtension: "wav"),
               let done else {
             throw localSpeechError("Bundled completion cue is missing")
         }
@@ -8934,9 +9079,9 @@ enum Sounds {
             throw localSpeechError("Completion cue did not finish")
         }
         guard let animationStartedAt, let audioPositionAtAnimation,
-              animationStartedAt >= requestedAt + 0.10,
+              animationStartedAt <= returnedAt,
               abs(audioPositionAtAnimation) < 0.08 else {
-            throw localSpeechError("Completion animation missed the scheduled audio onset")
+            throw localSpeechError("Completion animation did not start alongside playback")
         }
         print(String(format: "COMPLETION_SYNC animation_start=%.1fms audio_position=%.1fms",
                      (animationStartedAt-requestedAt)*1000, audioPositionAtAnimation*1000))
@@ -9220,6 +9365,9 @@ enum UpdateCheck {
     static let maxReleaseResponseBytes = 512 * 1024
 
     static func fetchLatest() async -> Result<GitHubRelease, UpdateCheckFailure> {
+        #if APP_STORE
+        return .failure(.unexpectedResponse)
+        #else
         var req = URLRequest(url: GITHUB_LATEST_RELEASE_URL)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         // The privacy docs promise exactly this fixed token — no
@@ -9241,6 +9389,7 @@ enum UpdateCheck {
         } catch {
             return .failure(.network)
         }
+        #endif
     }
 
     static func parseLatest(data: Data, response: URLResponse) -> Result<GitHubRelease, UpdateCheckFailure> {
@@ -9412,6 +9561,9 @@ enum SuperDictateUpdateInstaller {
     }
 
     static func prepare(manifest: SuperDictateUpdateManifest) async throws -> PreparedSuperDictateUpdate {
+        #if APP_STORE
+        throw SuperDictateUpdateInstallerError.appNotWritable
+        #else
         guard appCanBeReplaced(at: Bundle.main.bundleURL) else {
             throw SuperDictateUpdateInstallerError.appNotWritable
         }
@@ -9471,6 +9623,7 @@ enum SuperDictateUpdateInstaller {
         return PreparedSuperDictateUpdate(version: manifest.version,
                                           workDirectory: workDirectory,
                                           stagedAppURL: stagedAppURL)
+        #endif
     }
 
     static func appCanBeReplaced(at appURL: URL) -> Bool {
@@ -10219,7 +10372,7 @@ private final class RecordingHUDView: NSView {
         }
     }
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -10878,12 +11031,14 @@ private final class UpdateProgressAppDelegate: NSObject, NSApplicationDelegate, 
     }
 }
 
+
+
 @MainActor
 private final class HistoryOverlayPanel: NSPanel {
     var onEscape: (() -> Void)?
 
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    nonisolated override var canBecomeKey: Bool { true }
+    nonisolated override var canBecomeMain: Bool { true }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == ESCAPE_KEYCODE {
@@ -10910,6 +11065,8 @@ private struct AudioFileTranscriptionProgressState {
     }
 }
 
+
+
 @MainActor
 private final class HistoryItemLabel: NSTextField {
     init(_ text: String) {
@@ -10927,7 +11084,7 @@ private final class HistoryItemLabel: NSTextField {
         nil
     }
 
-    override var acceptsFirstResponder: Bool {
+    nonisolated override var acceptsFirstResponder: Bool {
         false
     }
 
@@ -10940,221 +11097,9 @@ private final class HistoryItemLabel: NSTextField {
     }
 }
 
-@MainActor
-private final class HistoryDeleteButton: NSButton {
-    let historyIndex: Int
-    private let normalBackground = NSColor.clear
-    private let hoverBackground = NSColor.systemRed.withAlphaComponent(0.12)
 
-    init(historyIndex: Int) {
-        self.historyIndex = historyIndex
-        super.init(frame: .zero)
-        title = ""
-        image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete")?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
-        imagePosition = .imageOnly
-        imageScaling = .scaleProportionallyDown
-        contentTintColor = .tertiaryLabelColor
-        isBordered = false
-        bezelStyle = .regularSquare
-        focusRingType = .none
-        setButtonType(.momentaryChange)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.cornerCurve = .continuous
-        layer?.backgroundColor = normalBackground.cgColor
 
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 28),
-            heightAnchor.constraint(equalToConstant: 28),
-        ])
-        toolTip = "Delete from History"
-        setAccessibilityLabel("Delete from History")
-    }
 
-    required init?(coder: NSCoder) {
-        nil
-    }
-
-    override var acceptsFirstResponder: Bool {
-        false
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-
-    func setHovered(_ hovered: Bool) {
-        layer?.backgroundColor = (hovered ? hoverBackground : normalBackground).cgColor
-        contentTintColor = hovered ? .systemRed : .tertiaryLabelColor
-    }
-}
-
-@MainActor
-private final class HistoryTranscriptItemView: NSControl {
-    enum HitAction {
-        case copy(String)
-        case delete(Int)
-    }
-
-    var transcript = ""
-    private let label: HistoryItemLabel
-    private let timingLabel: HistoryItemLabel
-    private let timingBadge = NSView()
-    private let deleteButton: HistoryDeleteButton
-    private let onDelete: (Int) -> Void
-    private var tracking: NSTrackingArea?
-    private let normalBackground = NSColor.controlBackgroundColor.withAlphaComponent(0.28)
-    private let hoverBackground = NSColor.labelColor.withAlphaComponent(0.08)
-    private let pressedBackground = NSColor.labelColor.withAlphaComponent(0.14)
-
-    init(transcript: String,
-         preview: String,
-         transcriptionDurationSeconds: Double?,
-         asrTiming: ASRTimingBreakdown?,
-         historyIndex: Int,
-         target: AnyObject?,
-         action: Selector,
-         onDelete: @escaping (Int) -> Void) {
-        self.transcript = transcript
-        self.onDelete = onDelete
-        label = HistoryItemLabel(preview)
-        timingLabel = HistoryItemLabel(transcriptionDurationLabel(transcriptionDurationSeconds))
-        deleteButton = HistoryDeleteButton(historyIndex: historyIndex)
-        super.init(frame: .zero)
-        self.target = target
-        self.action = action
-        wantsLayer = true
-        layer?.cornerRadius = 12
-        layer?.cornerCurve = .continuous
-        layer?.backgroundColor = normalBackground.cgColor
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.13).cgColor
-
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .labelColor
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 2
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-
-        timingBadge.wantsLayer = true
-        timingBadge.layer?.cornerRadius = 7
-        timingBadge.layer?.cornerCurve = .continuous
-        timingBadge.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
-        timingBadge.layer?.borderWidth = 1
-        timingBadge.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.14).cgColor
-        timingBadge.toolTip = asrTimingTooltip(asrTiming)
-        timingBadge.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(timingBadge)
-
-        timingLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-        timingLabel.textColor = transcriptionDurationSeconds == nil ? .tertiaryLabelColor : .secondaryLabelColor
-        timingLabel.alignment = .center
-        timingLabel.translatesAutoresizingMaskIntoConstraints = false
-        timingBadge.addSubview(timingLabel)
-
-        deleteButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(deleteButton)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 56),
-            timingBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            timingBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
-            timingBadge.widthAnchor.constraint(equalToConstant: 68),
-            timingBadge.heightAnchor.constraint(equalToConstant: 24),
-            timingLabel.leadingAnchor.constraint(equalTo: timingBadge.leadingAnchor, constant: 4),
-            timingLabel.trailingAnchor.constraint(equalTo: timingBadge.trailingAnchor, constant: -4),
-            timingLabel.centerYAnchor.constraint(equalTo: timingBadge.centerYAnchor),
-            label.leadingAnchor.constraint(equalTo: timingBadge.trailingAnchor, constant: 12),
-            label.trailingAnchor.constraint(equalTo: deleteButton.leadingAnchor, constant: -8),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            deleteButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            deleteButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        nil
-    }
-
-    override var acceptsFirstResponder: Bool {
-        false
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        return bounds.contains(point) ? self : nil
-    }
-
-    override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .arrow)
-    }
-
-    override func updateTrackingAreas() {
-        if let tracking {
-            removeTrackingArea(tracking)
-        }
-        let next = NSTrackingArea(rect: bounds,
-                                  options: [.activeAlways, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect],
-                                  owner: self,
-                                  userInfo: nil)
-        addTrackingArea(next)
-        tracking = next
-        super.updateTrackingAreas()
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = hoverBackground.cgColor
-        updateDeleteHover(for: event)
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        updateDeleteHover(for: event)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = normalBackground.cgColor
-        deleteButton.setHovered(false)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard let hitAction = hitAction(atWindowPoint: event.locationInWindow) else { return }
-        switch hitAction {
-        case .copy:
-            layer?.backgroundColor = pressedBackground.cgColor
-            guard let action else { return }
-            NSApp.sendAction(action, to: target, from: self)
-        case .delete(let historyIndex):
-            onDelete(historyIndex)
-        }
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        layer?.backgroundColor = normalBackground.cgColor
-    }
-
-    func hitAction(atWindowPoint point: NSPoint) -> HitAction? {
-        let localPoint = convert(point, from: nil)
-        guard bounds.contains(localPoint) else { return nil }
-        if deleteButton.frame.insetBy(dx: -6, dy: -6).contains(localPoint) {
-            return .delete(deleteButton.historyIndex)
-        }
-        return .copy(transcript)
-    }
-
-    private func updateDeleteHover(for event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        deleteButton.setHovered(deleteButton.frame.contains(point))
-    }
-}
 
 @MainActor
 private final class HistoryToolbarButton: NSControl {
@@ -11240,366 +11185,6 @@ private final class HistoryToolbarButton: NSControl {
     }
 }
 
-private func formattedUsageInteger(_ value: Int) -> String {
-    let formatter = NumberFormatter()
-    formatter.locale = Locale(identifier: "ru_RU")
-    formatter.numberStyle = .decimal
-    formatter.maximumFractionDigits = 0
-    return formatter.string(from: NSNumber(value: max(0, value))) ?? String(max(0, value))
-}
-
-private func formattedUsageDuration(_ seconds: Double) -> String {
-    let total = max(0, Int(seconds.rounded()))
-    if total >= 3_600 {
-        let hours = total / 3_600
-        let minutes = (total % 3_600) / 60
-        return minutes > 0 ? "\(hours) ч \(minutes) мин" : "\(hours) ч"
-    }
-    if total >= 60 {
-        let minutes = total / 60
-        let remainder = total % 60
-        return remainder > 0 ? "\(minutes) мин \(remainder) сек" : "\(minutes) мин"
-    }
-    return "\(total) сек"
-}
-
-private func formattedUsageSeconds(_ seconds: Double) -> String {
-    let formatter = NumberFormatter()
-    formatter.locale = Locale(identifier: "ru_RU")
-    formatter.minimumFractionDigits = 2
-    formatter.maximumFractionDigits = 2
-    return "\(formatter.string(from: NSNumber(value: max(0, seconds))) ?? "0,00") с"
-}
-
-private func compactUsageInteger(_ value: Int) -> String {
-    guard value >= 1_000 else { return String(max(0, value)) }
-    let scaled = Double(value) / 1_000
-    let digits = scaled >= 10 ? 0 : 1
-    return String(format: "%.*fк", digits, scaled).replacingOccurrences(of: ".", with: ",")
-}
-
-private func russianUsageDateRange(_ snapshot: DictationUsageWeekSnapshot,
-                                   calendar: Calendar) -> String {
-    guard let first = snapshot.days.first?.date,
-          let last = snapshot.days.last?.date else { return "" }
-    let locale = Locale(identifier: "ru_RU")
-    let firstComponents = calendar.dateComponents([.month, .year], from: first)
-    let lastComponents = calendar.dateComponents([.month, .year], from: last)
-    let lastFormatter = DateFormatter()
-    lastFormatter.locale = locale
-    lastFormatter.calendar = calendar
-    lastFormatter.dateFormat = "d MMMM"
-    if firstComponents == lastComponents {
-        return "\(calendar.component(.day, from: first))–\(lastFormatter.string(from: last))"
-    }
-    let firstFormatter = DateFormatter()
-    firstFormatter.locale = locale
-    firstFormatter.calendar = calendar
-    firstFormatter.dateFormat = "d MMM"
-    return "\(firstFormatter.string(from: first)) – \(lastFormatter.string(from: last))"
-}
-
-@MainActor
-private final class UsageMetricCard: NSView {
-    init(symbolName: String,
-         tint: NSColor,
-         title: String,
-         value: String,
-         detail: String) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 16
-        layer?.cornerCurve = .continuous
-        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.052).cgColor
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.12).cgColor
-
-        let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)?
-            .withSymbolConfiguration(.init(pointSize: 17, weight: .semibold))
-        icon.image?.isTemplate = true
-        icon.contentTintColor = tint
-        icon.imageScaling = .scaleProportionallyDown
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(icon)
-
-        let titleLabel = HistoryItemLabel(title)
-        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        titleLabel.textColor = .secondaryLabelColor
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleLabel)
-
-        let valueLabel = HistoryItemLabel(value)
-        valueLabel.font = .systemFont(ofSize: 31, weight: .bold)
-        valueLabel.textColor = .labelColor
-        valueLabel.lineBreakMode = .byTruncatingTail
-        valueLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(valueLabel)
-
-        let detailLabel = HistoryItemLabel(detail)
-        detailLabel.font = .systemFont(ofSize: 13, weight: .regular)
-        detailLabel.textColor = .tertiaryLabelColor
-        detailLabel.lineBreakMode = .byTruncatingTail
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(detailLabel)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 136),
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
-            icon.topAnchor.constraint(equalTo: topAnchor, constant: 17),
-            icon.widthAnchor.constraint(equalToConstant: 19),
-            icon.heightAnchor.constraint(equalToConstant: 19),
-            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            titleLabel.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
-            valueLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
-            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            valueLabel.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 13),
-            detailLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
-            detailLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            detailLabel.topAnchor.constraint(equalTo: valueLabel.bottomAnchor, constant: 5),
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        nil
-    }
-}
-
-@MainActor
-private final class DictationUsageChartView: NSView {
-    let snapshot: DictationUsageWeekSnapshot
-    private let calendar: Calendar
-
-    init(snapshot: DictationUsageWeekSnapshot, calendar: Calendar) {
-        self.snapshot = snapshot
-        self.calendar = calendar
-        super.init(frame: .zero)
-        wantsLayer = true
-        setAccessibilityLabel("График символов по дням")
-    }
-
-    required init?(coder: NSCoder) {
-        nil
-    }
-
-    override var isFlipped: Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let plot = NSRect(x: 24, y: 32, width: max(1, bounds.width - 48), height: max(1, bounds.height - 72))
-        let values = snapshot.days.map(\.usage.characterCount)
-        let maximum = max(1, values.max() ?? 0)
-        let slotWidth = plot.width / CGFloat(max(1, snapshot.days.count))
-        let barWidth = min(54, slotWidth * 0.54)
-
-        let gridColor = NSColor.separatorColor.withAlphaComponent(0.16)
-        for fraction in [CGFloat(0), 0.5, 1] {
-            let y = plot.maxY - (plot.height * fraction)
-            let path = NSBezierPath()
-            path.move(to: NSPoint(x: plot.minX, y: y))
-            path.line(to: NSPoint(x: plot.maxX, y: y))
-            path.lineWidth = 1
-            gridColor.setStroke()
-            path.stroke()
-        }
-
-        let peakIndex = values.firstIndex(of: values.max() ?? 0)
-        let dayFormatter = DateFormatter()
-        dayFormatter.locale = Locale(identifier: "ru_RU")
-        dayFormatter.calendar = calendar
-        dayFormatter.dateFormat = "EEE"
-
-        for (index, slot) in snapshot.days.enumerated() {
-            let value = slot.usage.characterCount
-            let normalized = CGFloat(value) / CGFloat(maximum)
-            let height = value > 0 ? max(4, plot.height * normalized) : 2
-            let centerX = plot.minX + (slotWidth * (CGFloat(index) + 0.5))
-            let rect = NSRect(x: centerX - (barWidth / 2),
-                              y: plot.maxY - height,
-                              width: barWidth,
-                              height: height)
-            let color: NSColor = index == peakIndex && value > 0 ? .systemPink : .systemBlue
-            color.withAlphaComponent(value > 0 ? 0.78 : 0.16).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: min(7, barWidth / 2), yRadius: min(7, barWidth / 2)).fill()
-
-            if value > 0 {
-                let valueText = compactUsageInteger(value) as NSString
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
-                    .foregroundColor: NSColor.secondaryLabelColor,
-                ]
-                let size = valueText.size(withAttributes: attributes)
-                valueText.draw(at: NSPoint(x: centerX - (size.width / 2),
-                                           y: max(3, rect.minY - size.height - 4)),
-                               withAttributes: attributes)
-            }
-
-            let rawDay = dayFormatter.string(from: slot.date)
-                .replacingOccurrences(of: ".", with: "")
-                .lowercased()
-            let dayText = rawDay as NSString
-            let dayAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
-                .foregroundColor: NSColor.tertiaryLabelColor,
-            ]
-            let daySize = dayText.size(withAttributes: dayAttributes)
-            dayText.draw(at: NSPoint(x: centerX - (daySize.width / 2), y: plot.maxY + 13),
-                         withAttributes: dayAttributes)
-        }
-
-        if snapshot.totalDictations == 0 {
-            let text = "За этот период пока нет данных" as NSString
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 14, weight: .medium),
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]
-            let size = text.size(withAttributes: attributes)
-            text.draw(at: NSPoint(x: bounds.midX - (size.width / 2),
-                                  y: plot.midY - (size.height / 2)),
-                      withAttributes: attributes)
-        }
-    }
-}
-
-@MainActor
-private final class DictationSpeechTimeChartView: NSView {
-    private let snapshot: DictationUsageWeekSnapshot
-    private let calendar: Calendar
-
-    init(snapshot: DictationUsageWeekSnapshot, calendar: Calendar) {
-        self.snapshot = snapshot
-        self.calendar = calendar
-        super.init(frame: .zero)
-        wantsLayer = true
-        setAccessibilityLabel("График времени речи по дням")
-    }
-
-    required init?(coder: NSCoder) {
-        nil
-    }
-
-    override var isFlipped: Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let plot = NSRect(x: 26,
-                          y: 42,
-                          width: max(1, bounds.width - 52),
-                          height: max(1, bounds.height - 82))
-        let values = snapshot.days.map { max(0, $0.usage.audioSeconds / 60) }
-        let maximum = max(1, values.max() ?? 0)
-        let slotWidth = plot.width / CGFloat(max(1, snapshot.days.count))
-
-        let gridColor = NSColor.separatorColor.withAlphaComponent(0.16)
-        for fraction in [CGFloat(0), 0.5, 1] {
-            let y = plot.maxY - (plot.height * fraction)
-            let path = NSBezierPath()
-            path.move(to: NSPoint(x: plot.minX, y: y))
-            path.line(to: NSPoint(x: plot.maxX, y: y))
-            path.lineWidth = 1
-            gridColor.setStroke()
-            path.stroke()
-        }
-
-        let points = values.enumerated().map { index, value in
-            NSPoint(x: plot.minX + (slotWidth * (CGFloat(index) + 0.5)),
-                    y: plot.maxY - (plot.height * CGFloat(value / maximum)))
-        }
-
-        func appendSmoothCurve(to path: NSBezierPath, moveToFirst: Bool = true) {
-            guard let first = points.first else { return }
-            if moveToFirst {
-                path.move(to: first)
-            }
-            guard points.count > 1 else { return }
-            for index in 1..<points.count {
-                let p0 = points[max(0, index - 2)]
-                let p1 = points[index - 1]
-                let p2 = points[index]
-                let p3 = points[min(points.count - 1, index + 1)]
-                let control1 = NSPoint(x: p1.x + ((p2.x - p0.x) / 6),
-                                       y: p1.y + ((p2.y - p0.y) / 6))
-                let control2 = NSPoint(x: p2.x - ((p3.x - p1.x) / 6),
-                                       y: p2.y - ((p3.y - p1.y) / 6))
-                path.curve(to: p2, controlPoint1: control1, controlPoint2: control2)
-            }
-        }
-
-        if let first = points.first, let last = points.last {
-            let area = NSBezierPath()
-            area.move(to: NSPoint(x: first.x, y: plot.maxY))
-            area.line(to: first)
-            appendSmoothCurve(to: area, moveToFirst: false)
-            area.line(to: NSPoint(x: last.x, y: plot.maxY))
-            area.close()
-            NSColor.systemOrange.withAlphaComponent(0.10).setFill()
-            area.fill()
-
-            let line = NSBezierPath()
-            appendSmoothCurve(to: line)
-            line.lineWidth = 3
-            line.lineCapStyle = .round
-            line.lineJoinStyle = .round
-            NSColor.systemOrange.withAlphaComponent(0.88).setStroke()
-            line.stroke()
-        }
-
-        let dayFormatter = DateFormatter()
-        dayFormatter.locale = Locale(identifier: "ru_RU")
-        dayFormatter.calendar = calendar
-        dayFormatter.dateFormat = "EEE"
-        let peakIndex = values.firstIndex(of: values.max() ?? 0)
-
-        for (index, slot) in snapshot.days.enumerated() {
-            guard index < points.count else { continue }
-            let point = points[index]
-            let dotRadius: CGFloat = index == peakIndex && values[index] > 0 ? 5.5 : 4
-            let dotColor: NSColor = index == peakIndex && values[index] > 0 ? .systemPink : .systemOrange
-            dotColor.setFill()
-            NSBezierPath(ovalIn: NSRect(x: point.x - dotRadius,
-                                        y: point.y - dotRadius,
-                                        width: dotRadius * 2,
-                                        height: dotRadius * 2)).fill()
-
-            if values[index] > 0 {
-                let valueText = "\(Int(values[index].rounded())) м" as NSString
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
-                    .foregroundColor: NSColor.secondaryLabelColor,
-                ]
-                let size = valueText.size(withAttributes: attributes)
-                valueText.draw(at: NSPoint(x: point.x - (size.width / 2),
-                                           y: max(4, point.y - size.height - 10)),
-                               withAttributes: attributes)
-            }
-
-            let dayText = dayFormatter.string(from: slot.date)
-                .replacingOccurrences(of: ".", with: "")
-                .lowercased() as NSString
-            let dayAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor.tertiaryLabelColor,
-            ]
-            let daySize = dayText.size(withAttributes: dayAttributes)
-            dayText.draw(at: NSPoint(x: point.x - (daySize.width / 2), y: plot.maxY + 14),
-                         withAttributes: dayAttributes)
-        }
-
-        if snapshot.totalDictations == 0 {
-            let text = "За этот период пока нет данных" as NSString
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 14, weight: .medium),
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]
-            let size = text.size(withAttributes: attributes)
-            text.draw(at: NSPoint(x: bounds.midX - (size.width / 2),
-                                  y: plot.midY - (size.height / 2)),
-                      withAttributes: attributes)
-        }
-    }
-}
-
 @MainActor
 final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private struct CachedInsertionTarget {
@@ -11622,9 +11207,20 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let hotkey = HotkeyListener()
     private let asr = TranscriptionWorker()
     private let insertionTargetTracker = FocusedInsertionTargetTracker()
-    private let settings = Settings.shared
+    private let settings: Settings
 
-    private var isRecording = false
+    private var recordingReuse: BatchWindowReuseContext?
+    private var windowPreparation: Task<Void, Never>?
+    private var isRecording = false {
+        didSet {
+            // Covers release, escape, permissions, route changes and termination.
+            if !isRecording {
+                windowPreparation?.cancel()
+                windowPreparation = nil
+                recordingReuse = nil
+            }
+        }
+    }
     private var recordingAudioStartupID: UUID?
     private var isBusy = false
     private var isReady = false
@@ -11636,6 +11232,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var activeSpeechModelProfile: SpeechModelProfile = .productionDefault
     private var fallbackSpeechModelProfileAfterStartupFailure: SpeechModelProfile?
     private var startupTask: Task<Void, Never>?
+    private var startupAttemptID: UUID?
     private var updateCheckLoopTask: Task<Void, Never>?
     private var manualUpdateCheckTask: Task<Void, Never>?
     private var settingsReloadRetryWorkItem: DispatchWorkItem?
@@ -11648,6 +11245,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var didTouchAudioEngine = false
     private var permissionReadinessTimer: Timer?
     private var lastPermissionReadinessMissingKey: String?
+    #if DEBUG
+    private var missingPermissionsForTesting: [Permission]?
+    #endif
     /// Recording-time system-audio mute state machine. Main-actor
     /// only; transitions are driven by muteIfNeededForRecording /
     /// unmuteIfWeMuted and the SystemAudio.*Async completions. The
@@ -11658,7 +11258,6 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// still in flight; the in-flight completion honours it.
     private var systemAudioUnmuteRequested = false
     private var maxDurationWorkItem: DispatchWorkItem?
-    private var audioIdleStopWorkItem: DispatchWorkItem?
     private var isRestartingAudioInput = false
     private var audioInputRecoveryTimer: Timer?
     private var audioInputRecoveryAttempt = 0
@@ -11684,6 +11283,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var staleRecordingLevelTicks = 0
     private var recordingHUDPanel: NSPanel?
     private var recordingHUDView: RecordingHUDView?
+    private var recordingHUDScreenID: CGDirectDisplayID?
+    private var recordingHUDPreviewTask: Task<Void, Never>?
+    private var recordingHUDPreviewID: UUID?
     private var recordingHUDTranscribingStartedAt: TimeInterval?
     private var recordingHUDAnimationToken = 0
     private var recordingStartSoundWorkItem: DispatchWorkItem?
@@ -11718,10 +11320,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var historyOverlayPresented = false
     private var historyOverlayGlobalDismissMonitor: Any?
     private var historyOverlayLocalDismissMonitor: Any?
-    private var historyHotkeyGate = RepeatedTriggerGate()
-    private var historyOverlayRows: [HistoryTranscriptItemView] = []
-    private var historyOverlayPage = 0
-    private let historyOverlayPageSize = 5
+    private weak var historyArchiveView: HistoryArchiveView?
     private var audioFileTranscriptionTask: Task<Void, Never>?
     private var audioFileTranscriptionState: AudioFileTranscriptionProgressState?
     private var audioFileTranscriptionGeneration = 0
@@ -11729,12 +11328,26 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private weak var audioFileTranscriptionTitleLabel: NSTextField?
     private weak var audioFileTranscriptionDetailLabel: NSTextField?
     private var statisticsOverlayWindow: HistoryOverlayPanel?
+    private weak var statisticsView: UsageStatisticsView?
     private var statisticsOverlayAnimationToken = 0
     private var statisticsOverlayPresented = false
     private var statisticsOverlayGlobalDismissMonitor: Any?
     private var statisticsOverlayLocalDismissMonitor: Any?
-    private var controlPanelLaunchInProgress = false
-    private var controlPanelProcess: Process?
+    private lazy var historyControls: AppInterfaceController = {
+        let controller = AppInterfaceController(settings: settings)
+        controller.runtimeStateProvider = { [weak self] in self?.latestRuntimeState }
+        controller.onRuntimeAction = { [weak self] action in _ = self?.performRuntimeAction(action) }
+        controller.onQuit = { [weak self] in self?.requestApplicationQuit() }
+        return controller
+    }()
+    private var appCommandResults: [String: String] = [:]
+    private var firstRunActive = false
+    private var firstRunStartupTriggered = false
+    private var firstRunRefreshTimer: Timer?
+    private weak var firstRunView: FirstRunView?
+    private var firstRunMissingPermissionsOverride: [Permission]?
+    private var publishesRuntimeState = true
+    private var latestRuntimeState: AgentRuntimeState?
 
     /// Local transcript archive, newest first. UI applies the user's visible limit.
     private var history: [TranscriptHistoryEntry] = []
@@ -11743,21 +11356,11 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         limitedRecentTranscriptEntries(history, limit: settings.recentTranscriptLimit)
     }
 
-    private var historyOverlayPageCount: Int {
-        max(1, (history.count + historyOverlayPageSize - 1) / historyOverlayPageSize)
-    }
 
-    private var historyOverlayPageEntries: [(archiveIndex: Int, entry: TranscriptHistoryEntry)] {
-        transcriptHistoryPageRange(itemCount: history.count,
-                                   requestedPage: historyOverlayPage,
-                                   pageSize: historyOverlayPageSize).map {
-            (archiveIndex: $0, entry: history[$0])
-        }
-    }
 
-    private func clampHistoryOverlayPage() {
-        historyOverlayPage = min(max(0, historyOverlayPage), historyOverlayPageCount - 1)
-    }
+
+
+
 
     /// In-session click counter per permission. The first click asks
     /// macOS; later clicks open the matching System Settings pane.
@@ -11786,6 +11389,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case replace
     }
 
+    private var correctionSyncAccess: ScopedFileAccess?
     private var correctionSyncTimer: Timer?
     private var correctionSyncFileFingerprint: CorrectionSyncFileFingerprint?
     private var correctionSyncBaselineCorrections: [TranscriptCorrection] = []
@@ -11808,7 +11412,274 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var correctionShareCleanupDelegate: CorrectionShareCleanupDelegate?
     private var pendingSharedCorrectionsURL: URL?
 
+    init(settings: Settings = .shared) {
+        self.settings = settings
+        super.init()
+    }
+
     // MARK: - Lifecycle
+
+    static func testSingleProcessRuntime() throws {
+        let suite = "com.local.superdictate.runtime-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        let owner = ParakeyApp(settings: settings)
+        owner.publishesRuntimeState = false
+        owner.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer {
+            owner.stopPermissionReadinessMonitor()
+            NSStatusBar.system.removeStatusItem(owner.statusItem)
+        }
+        owner.updateMenuBarVisibility()
+        guard settings.showInMenuBar, owner.statusItem.isVisible else {
+            throw localSpeechError("A new user must have a visible menu bar icon")
+        }
+        settings.showInMenuBar = false
+        owner.updateMenuBarVisibility()
+        guard !owner.statusItem.isVisible, !Settings(defaults: defaults).showInMenuBar else {
+            throw localSpeechError("Hiding the menu bar icon must persist without stopping the app")
+        }
+        settings.showInMenuBar = true
+        owner.updateMenuBarVisibility()
+        guard owner.statusItem.isVisible else {
+            throw localSpeechError("The menu bar icon must be restorable from settings")
+        }
+        owner.isReady = true
+        owner.isCoreRuntimeReady = true
+        owner.isRecording = true
+        owner.prepareRecordingWindows()
+        guard owner.recordingReuse == nil else { throw localSpeechError("Reuse should start disabled") }
+        settings.recognizeWhileRecording = true
+        owner.activeSpeechModelProfile = .whisperTurbo
+        owner.prepareRecordingWindows()
+        guard owner.recordingReuse == nil else { throw localSpeechError("Whisper cannot prefetch Parakeet windows") }
+        owner.activeSpeechModelProfile = .parakeetUltra
+        owner.prepareRecordingWindows()
+        guard let preparation = owner.windowPreparation, owner.recordingReuse != nil,
+              Settings(defaults: defaults).recognizeWhileRecording else {
+            throw localSpeechError("Recording did not start a Parakeet cache")
+        }
+        guard !owner.performRuntimeAction("pause"), !owner.performRuntimeAction("restart"),
+              !settings.dictationPaused else { throw localSpeechError("Runtime control interrupted recording") }
+        owner.isRecording = false
+        guard preparation.isCancelled, owner.windowPreparation == nil, owner.recordingReuse == nil else {
+            throw localSpeechError("Stopped recording retained its speculative task or cache")
+        }
+        let feedback = settings.playFeedbackSounds
+        settings.playFeedbackSounds = false
+        owner.recordingHUDTranscribingStartedAt = ProcessInfo.processInfo.systemUptime
+        let session = owner.recordingHUDTargetSessionToken
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        var dispatches = 0
+        let stale = owner.insertDictationAtCompletion("fixture", destinationPID: pid, session: session &- 1) { _ in
+            dispatches += 1
+            return true
+        }
+        let immediate = owner.insertDictationAtCompletion("fixture", destinationPID: pid, session: session) { _ in
+            dispatches += 1
+            return owner.recordingHUDTranscribingStartedAt != nil
+        }
+        settings.playFeedbackSounds = feedback
+        guard !stale.inserted, immediate.inserted, dispatches == 1, owner.recordingHUDTranscribingStartedAt == nil else {
+            throw localSpeechError("Dictation must dispatch once before closing the current HUD")
+        }
+        owner.activeSpeechModelProfile = .productionDefault
+        settings.recognizeWhileRecording = false
+        owner.recordingAudioStartupID = UUID()
+        guard !owner.performRuntimeAction("pause") else { throw localSpeechError("Runtime control interrupted microphone startup") }
+        owner.recordingAudioStartupID = nil
+        owner.isBusy = true
+        guard !owner.performRuntimeAction("pause"), !owner.performRuntimeAction("restart") else {
+            throw localSpeechError("Runtime control interrupted transcription")
+        }
+        owner.isBusy = false
+        guard owner.performRuntimeAction("pause"), settings.dictationPaused,
+              !owner.isReady, !owner.isCoreRuntimeReady, !owner.isTerminating,
+              owner.agentStateStatusDetail().status == "paused",
+              owner.hotkey.onShowHistory != nil,
+              owner.hotkey.canStartRecording?() == false,
+              !owner.applicationShouldTerminateAfterLastWindowClosed(NSApp) else {
+            throw localSpeechError("Pause must retain the owner and history shortcut while disabling capture")
+        }
+        settings.hotkeyKeycode = 96
+        settings.speechModelProfile = .whisperTurbo
+        owner.reloadSettingsWhenIdle()
+        guard owner.hotkey.hotkey.keycode == 96, owner.startupTask == nil, settings.dictationPaused else {
+            throw localSpeechError("Changing settings while paused must keep history shortcuts active without starting ASR")
+        }
+        try owner.audio.verifyCaptureGraphReleased()
+        guard Settings(defaults: defaults).dictationPaused else { throw localSpeechError("Pause did not survive reopening settings") }
+        guard !owner.performRuntimeAction("unknown") else { throw localSpeechError("Unknown runtime action was accepted") }
+        print("SINGLE_PROCESS_RUNTIME recording_guard=true startup_guard=true transcription_guard=true pause_persisted=true history_retained=true microphone_released=true windows_do_not_quit=true")
+    }
+
+    #if DEBUG
+    static func testStartupTransitions() throws {
+        let suite = "com.local.superdictate.startup-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        let owner = ParakeyApp(settings: settings)
+        owner.publishesRuntimeState = false
+        owner.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer {
+            owner.isTerminating = true
+            owner.startupTask?.cancel()
+            owner.settingsReloadRetryWorkItem?.cancel()
+            owner.stopPermissionReadinessMonitor()
+            owner.stopAudioInputRecovery()
+            NSStatusBar.system.removeStatusItem(owner.statusItem)
+        }
+        owner.isSpeechModelReady = true
+        owner.missingPermissionsForTesting = []
+        owner.startPermissionReadinessMonitor(reason: "fixture waiting for permission")
+        let completedTimer = owner.permissionReadinessTimer!
+        owner.permissionReadinessTimerFired(completedTimer)
+        guard owner.isRestartingAudioInput, !owner.didTouchAudioEngine else {
+            throw localSpeechError("Granting permissions did not resume the prepared runtime")
+        }
+        owner.isRestartingAudioInput = false
+        owner.permissionReadinessTimerFired(completedTimer)
+        guard !owner.isRestartingAudioInput else {
+            throw localSpeechError("An obsolete permission timer restarted audio again")
+        }
+        owner.missingPermissionsForTesting = [.microphone]
+        owner.isSpeechModelReady = false
+        owner.startPermissionReadinessMonitor(reason: "fixture loading model")
+        owner.permissionReadinessTimerFired(owner.permissionReadinessTimer!)
+        guard !owner.isRestartingAudioInput else {
+            throw localSpeechError("Permission polling started audio before model preparation")
+        }
+        owner.missingPermissionsForTesting = []
+        owner.startupFailure = StartupFailure(stage: .speechModel, detail: "fixture offline")
+        owner.permissionReadinessTimerFired(owner.permissionReadinessTimer!)
+        guard !owner.isRestartingAudioInput, owner.startupFailure?.stage == .speechModel else {
+            throw localSpeechError("Granting permission must not hide a failed model preparation")
+        }
+        owner.startupFailure = nil
+        owner.missingPermissionsForTesting = [.microphone]
+        owner.isSpeechModelReady = true
+        if AppDistribution.isAppStore {
+            owner.startAudioRuntimeAfterWake(reason: "fixture missing microphone permission")
+            guard !owner.isRestartingAudioInput, !owner.didTouchAudioEngine,
+                  owner.agentStateStatusDetail().status == "needs_permissions",
+                  owner.hotkey.onShowHistory != nil else {
+                throw localSpeechError("The Store runtime must wait for permission while keeping history available")
+            }
+        }
+        owner.startupTask = Task { }
+        let currentAttempt = UUID()
+        owner.startupAttemptID = currentAttempt
+        let progressUpdate = SpeechModelProgressTracker().consume(
+            .init(fractionCompleted: 0.2, phase: .downloading(completedFiles: 1, totalFiles: 2)), totalBytes: 100)
+        let previousTitle = owner.startupStatusTitle
+        owner.updateSpeechModelStartupProgress(progressUpdate, attemptID: UUID())
+        guard owner.startupStatusTitle == previousTitle, owner.speechModelStartupProgressFraction == nil else {
+            throw localSpeechError("Progress from a superseded startup changed the current interface")
+        }
+        owner.updateSpeechModelStartupProgress(progressUpdate, attemptID: currentAttempt)
+        guard owner.startupStatusTitle == progressUpdate.title else {
+            throw localSpeechError("Progress from the current startup was ignored")
+        }
+        settings.speechModelProfile = .whisperTurbo
+        settings.hotkeyKeycode = 96
+        owner.fallbackSpeechModelProfileAfterStartupFailure = .productionDefault
+        owner.recordStartupFailure(stage: .speechModel, error: localSpeechError("fixture superseded download"),
+            reason: "fixture model changed during preparation", attemptedProfile: .whisperLargeV3)
+        guard settings.speechModelProfile == .whisperTurbo, owner.startupFailure == nil,
+              owner.fallbackSpeechModelProfileAfterStartupFailure == nil else {
+            throw localSpeechError("A failed superseded load overwrote the user's latest model choice")
+        }
+        owner.reloadSettingsWhenIdle()
+        guard owner.settingsReloadRetryWorkItem != nil,
+              owner.activeSpeechModelProfile == .productionDefault,
+              owner.hotkey.hotkey.keycode != 96 else {
+            throw localSpeechError("Settings changed during preparation must remain queued")
+        }
+        settings.hotkeyKeycode = 97
+        owner.reloadSettingsWhenIdle()
+        let newestRetry = owner.settingsReloadRetryWorkItem
+        guard newestRetry != nil else { throw localSpeechError("The last settings change was dropped") }
+        settings.dictationPaused = true
+        owner.startupTask?.cancel()
+        owner.startupTask = nil
+        owner.resumeDeferredSettingsReload()
+        guard owner.hotkey.hotkey.keycode == 97, owner.settingsReloadRetryWorkItem == nil,
+              owner.startupTask == nil, settings.dictationPaused else {
+            throw localSpeechError("Deferred settings must apply the latest choice without resuming paused dictation")
+        }
+        try owner.audio.verifyCaptureGraphReleased()
+        settings.dictationPaused = false
+        settings.speechModelProfile = .productionDefault
+        owner.isSpeechModelReady = false
+        owner.reloadSettingsWhenIdle()
+        guard owner.startupTask != nil else {
+            throw localSpeechError("Returning to the previous model after a failed load must prepare it again")
+        }
+        print("STARTUP_TRANSITIONS permission_handoff=true store_waits_for_grant=true model_guard=true settings_coalesced=true stale_progress_ignored=true previous_model_reloaded=true microphone_untouched=true")
+    }
+    #endif
+
+    private func keepHistoryShortcutAvailable() {
+        guard !isTerminating else { return }
+        hotkey.onShowHistory = { [weak self] in self?.toggleHistoryOverlay() }
+        hotkey.canStartRecording = { [weak self] in
+            guard let self else { return false }
+            return self.isReady && !self.settings.dictationPaused && !self.isRecording
+                && self.recordingAudioStartupID == nil && !self.isBusy && !self.isTerminating
+        }
+        hotkey.isRecordingActive = { [weak self] in self?.isRecording == true }
+        if CommandLine.arguments.contains("--self-test") { return }
+        guard !hotkeyPausedForExternalCapture,
+              Permissions.isGranted(.accessibility), Permissions.isGranted(.inputMonitoring) else { return }
+        _ = hotkey.start()
+    }
+
+    @discardableResult
+    private func performRuntimeAction(_ action: String) -> Bool {
+        guard !isRecording, recordingAudioStartupID == nil, !isBusy,
+              audioFileTranscriptionTask == nil, !isTerminating,
+              startupTask == nil, !isRestartingAudioInput, !isSwitchingSpeechModel else { return false }
+        switch action {
+        case "pause":
+            settings.dictationPaused = true
+            isReady = false
+            isCoreRuntimeReady = false
+            shouldResumeRuntimeAfterWake = false
+            stopAudioInputRecovery()
+            stopPermissionReadinessMonitor()
+            stopAudioEngineImmediately()
+            hotkey.resetToggleState()
+            keepHistoryShortcutAvailable()
+            if !CommandLine.arguments.contains("--self-test") { startPermissionReadinessMonitor(reason: "paused history") }
+            setMenuBarState(.idle)
+            rebuildMenu()
+        case "resume":
+            if !settings.dictationPaused && isReady { return true }
+            settings.dictationPaused = false
+            if isSpeechModelReady && activeSpeechModelProfile == settings.speechModelProfile {
+                startAudioRuntimeAfterWake(reason: "resume dictation")
+            }
+            else { startStartup(reason: "resume dictation") }
+        case "restart":
+            settings.dictationPaused = false
+            startStartup(reason: "restart dictation", reloadModel: true)
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func requestApplicationQuit() {
+        guard confirmStopDictation() else { return }
+        finishApplicationQuit()
+    }
+
+    private func finishApplicationQuit() {
+        guard historyControls.applicationShouldTerminate(NSApp) == .terminateNow else { return }
+        NSApp.terminate(nil)
+    }
 
     private func completeReadinessIfPossible(reason: String) {
         let missing = (isReady || isCoreRuntimeReady) ? missingPermissions() : []
@@ -11851,7 +11722,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // (enterPermissionBlockedState), which also resets the toggle.
         hotkey.canStartRecording = { [weak self] in
             guard let self else { return false }
-            return self.isReady && !self.isRecording && self.recordingAudioStartupID == nil && !self.isBusy && !self.isTerminating
+            return self.isReady && !self.settings.dictationPaused && !self.isRecording && self.recordingAudioStartupID == nil && !self.isBusy && !self.isTerminating
         }
         let hotkeyReady = hotkeyPausedForExternalCapture || hotkey.start()
         if hotkeyPausedForExternalCapture {
@@ -11884,7 +11755,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         if recordingHUDPanel == nil, settings.showRecordingWaveform,
-           selectedRecordingHUDNotchGeometry() != nil {
+           recordingWaveGeometry() != nil {
             recordingHUDPanel = makeRecordingHUDPanel()
         }
         isReady = true
@@ -11901,6 +11772,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if AppDistribution.isAppStore {
+            firstRunActive = settings.beginFirstRunIfNeeded()
+        }
         if settings.normalizeSpeechModelProfileForCurrentBuild() {
             log("ASR: reset unsupported saved speech model selection to \(settings.speechModelProfile.shortName)")
         }
@@ -11928,6 +11802,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.handleAudioConfigurationChange()
             }
         }
+        #if !APP_STORE
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(appCommandReceived(_:)),
+            name: AppActivation.request, object: nil)
+        #endif
         installWorkspacePowerObservers()
         installGlobalMouseMonitor()
         installHotkeyCaptureObservers()
@@ -11939,7 +11817,21 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey.setAlternateCompletionEnabled(settings.alternateCompletionEnabled)
         hotkey.setHistoryHotkey(settings.configuredHistoryHotkey)
         hotkey.setTriggerMode(settings.triggerMode)
-        startStartup(reason: "launch")
+        historyControls.prepareInterface()
+        if firstRunActive {
+            startFirstRunRefresh()
+        } else if settings.dictationPaused {
+            keepHistoryShortcutAvailable()
+            startPermissionReadinessMonitor(reason: "paused history")
+            rebuildMenu()
+        } else {
+            startStartup(reason: "launch")
+        }
+        if AppDistribution.isAppStore {
+            let loginLaunch = NSAppleEventManager.shared().currentAppleEvent?
+                .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+            if !loginLaunch { openControlPanelFromAgent() }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -11948,40 +11840,46 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openControlPanelFromAgent() {
-        if SuperDictateControlPanelRegistry.activateExistingPanelIfPresent() {
-            log("control panel activated from agent")
+        showHistoryOverlay()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        historyControls.applicationShouldTerminate(sender)
+    }
+
+    @objc private func appCommandReceived(_ notification: Notification) {
+        guard let command = notification.userInfo?["command"] as? String,
+              AppActivation.commands.contains(command) else { return }
+        let identifier = notification.object as? String
+        if let identifier, let result = appCommandResults[identifier] {
+            AppActivation.reply(to: notification, result: result)
             return
         }
-        guard !controlPanelLaunchInProgress else {
-            log("control panel open coalesced while launch is in progress")
-            return
-        }
-        guard let executablePath = Bundle.main.executablePath else {
-            log("control panel open failed: missing executable path")
-            return
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = []
-        process.environment = systemToolProcessEnvironment()
-        controlPanelLaunchInProgress = true
-        controlPanelProcess = process
-        process.terminationHandler = { [weak self] terminatedProcess in
-            Task { @MainActor in
-                guard let self else { return }
-                if self.controlPanelProcess === terminatedProcess {
-                    self.controlPanelProcess = nil
-                    self.controlPanelLaunchInProgress = false
-                }
+        let result: String
+        switch command {
+        case "showHistory": showHistoryOverlay(); result = "shown"
+        case "hideHistory": closeHistoryOverlay(); result = "hidden"
+        case "status":
+            let screen = recordingHUDPanel?.screen
+            result = "\(agentStateStatusDetail().status) pid=\(getpid()) historyShortcut=\(hotkey.isListening) historyVisible=\(historyOverlayPresented) hudVisible=\(recordingHUDPanel?.isVisible == true) hudPreview=\(recordingHUDPreviewID != nil) hudScreen=\(screen?.localizedName ?? "none") hudCapsule=\((recordingHUDView?.notchGeometry?.capsuleTopInset ?? 0) > 0) hudFrames=\(recordingHUDView?.notchRenderedFrames ?? 0)"
+        case "previewTopCapsule":
+            result = previewTopCapsuleOnExternalDisplay()
+        case "quit":
+            guard !isRecording, !isBusy, recordingAudioStartupID == nil else {
+                AppActivation.reply(to: notification, result: "busy"); return
             }
+            result = "quitting"
+        default: result = performRuntimeAction(command) ? "accepted" : "busy"
         }
-        do {
-            try process.run()
-            log("control panel opened from agent")
-        } catch {
-            controlPanelProcess = nil
-            controlPanelLaunchInProgress = false
-            log("control panel open failed: \(error.localizedDescription)")
+        if let identifier {
+            if appCommandResults.count >= 32 { appCommandResults.removeAll(keepingCapacity: true) }
+            appCommandResults[identifier] = result
+        }
+        AppActivation.reply(to: notification, result: result)
+        if command == "quit" {
+            DispatchQueue.main.asyncAfter(deadline: .now()+0.2) { [weak self] in self?.finishApplicationQuit() }
         }
     }
 
@@ -11991,9 +11889,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
+        firstRunRefreshTimer?.invalidate()
+        firstRunRefreshTimer = nil
+        cancelRecordingHUDPreview()
+        historyControls.shutdown()
+        DistributedNotificationCenter.default().removeObserver(self, name: AppActivation.request, object: nil)
         stopAudioInputRecovery()
-        controlPanelProcess = nil
-        controlPanelLaunchInProgress = false
         hotkeyRecorder?.cancel()
         hotkeyRecorder = nil
         publishAgentState(status: "stopping", detail: "Dictation service is stopping.")
@@ -12029,7 +11930,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func installHotkeyCaptureObservers() {
-        let center = DistributedNotificationCenter.default()
+        let center = NotificationCenter.default
         center.addObserver(self,
                            selector: #selector(externalHotkeyCaptureDidBegin(_:)),
                            name: HOTKEY_CAPTURE_BEGIN_NOTIFICATION,
@@ -12047,7 +11948,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func removeHotkeyCaptureObservers() {
         hotkeyCaptureFailsafeTimer?.invalidate()
         hotkeyCaptureFailsafeTimer = nil
-        let center = DistributedNotificationCenter.default()
+        let center = NotificationCenter.default
         center.removeObserver(self, name: HOTKEY_CAPTURE_BEGIN_NOTIFICATION, object: nil)
         center.removeObserver(self, name: HOTKEY_CAPTURE_END_NOTIFICATION, object: nil)
         center.removeObserver(self, name: SETTINGS_CHANGED_NOTIFICATION, object: nil)
@@ -12055,36 +11956,42 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func externalSettingsDidChange(_ notification: Notification) {
         guard !isTerminating else { return }
+        if !settings.usageStatisticsEnabled { closeStatisticsOverlay() }
         reloadSettingsWhenIdle(logDeferral: true)
     }
 
     private func reloadSettingsWhenIdle(logDeferral: Bool = false) {
         settingsReloadRetryWorkItem?.cancel()
         settingsReloadRetryWorkItem = nil
-        guard !isRecording, !isBusy else {
+        guard !isTerminating else { return }
+        guard !isRecording, recordingAudioStartupID == nil, !isBusy,
+              startupTask == nil, !isRestartingAudioInput,
+              !isSwitchingSpeechModel, !isResettingSpeechModelCache else {
             let retry = DispatchWorkItem { [weak self] in
                 self?.reloadSettingsWhenIdle()
             }
             settingsReloadRetryWorkItem = retry
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: retry)
             if logDeferral {
-                log("settings reload deferred until the current dictation finishes")
+                log("settings reload deferred until the current runtime operation finishes")
             }
             return
         }
         _ = settings.refreshFromDisk()
         let nextInputPreference = settings.inputDevice
-        if settings.speechModelProfile != activeSpeechModelProfile {
-            guard startupTask == nil else { return }
-            fallbackSpeechModelProfileAfterStartupFailure = activeSpeechModelProfile
-            startStartup(reason: "settings speech model change")
-            return
-        }
         hotkey.setHotkey(settings.configuredHotkey)
         hotkey.setEnterHotkey(settings.configuredEnterHotkey)
         hotkey.setAlternateCompletionEnabled(settings.alternateCompletionEnabled)
         hotkey.setHistoryHotkey(settings.configuredHistoryHotkey)
         hotkey.setTriggerMode(settings.triggerMode)
+
+        if settings.speechModelProfile != activeSpeechModelProfile || !isSpeechModelReady {
+            if settings.dictationPaused { rebuildMenu(); return }
+            guard startupTask == nil else { return }
+            fallbackSpeechModelProfileAfterStartupFailure = activeSpeechModelProfile
+            startStartup(reason: "settings speech model change")
+            return
+        }
         rebuildMenu()
         if shouldRestartAudioInputForSettingsChange(
             previousPreference: audioInputPreferenceAtLastEngineStart,
@@ -12095,6 +12002,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             restartAudioInput(reason: "settings input device change")
         }
         log("settings reloaded without restarting the speech model")
+    }
+
+    private func resumeDeferredSettingsReload() {
+        if settingsReloadRetryWorkItem != nil { reloadSettingsWhenIdle() }
     }
 
     @objc private func externalHotkeyCaptureDidBegin(_ notification: Notification) {
@@ -12164,6 +12075,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func installGlobalMouseMonitor() {
+        #if APP_STORE
+        return
+        #else
         removeGlobalMouseMonitor()
         globalMouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
             let point = NSEvent.mouseLocation
@@ -12181,6 +12095,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 )
             }
         }
+        #endif
     }
 
     private func removeGlobalMouseMonitor() {
@@ -12226,7 +12141,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func startStartup(reason: String) {
+    private func startStartup(reason: String, reloadModel: Bool = false) {
+        guard !settings.dictationPaused else { rebuildMenu(); return }
         guard startupTask == nil else {
             log("startup ignored (\(reason)): already in progress")
             rebuildMenu()
@@ -12247,15 +12163,21 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // makes the first-launch CoreML compile of the ANE Encoder
         // hang. The bench under experiments/swift-bench/ never opens
         // an audio session so it doesn't see this.
+        let attemptID = UUID()
+        startupAttemptID = attemptID
         startupTask = Task { @MainActor in
             var stage = StartupFailureStage.speechModel
             defer {
                 startupTask = nil
+                startupAttemptID = nil
+                resumeDeferredSettingsReload()
                 rebuildMenu()
                 recoverRuntimeAfterWakeIfNeeded(reason: "startup finished after wake")
             }
 
             do {
+                if reloadModel { await asr.unload() }
+                guard !Task.isCancelled, !isTerminating else { return }
                 let progressTracker = SpeechModelProgressTracker()
                 try await asr.load(profile: speechModelProfile) { [weak self] progress in
                     let update = progressTracker.consume(
@@ -12264,7 +12186,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     )
                     guard update.shouldDispatch else { return }
                     Task { @MainActor in
-                        self?.updateSpeechModelStartupProgress(update)
+                        self?.updateSpeechModelStartupProgress(update, attemptID: attemptID)
                     }
                 }
                 guard !Task.isCancelled, !isTerminating else { return }
@@ -12288,6 +12210,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 await recoverPendingDictationsAfterStartup()
                 guard !Task.isCancelled, !isTerminating else { return }
+                guard !waitForAudioStartupPermissions(reason: reason) else { return }
 
                 stage = .audioInput
                 setStartupPhase("audio", title: "Starting audio input…")
@@ -12302,9 +12225,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 completeReadinessIfPossible(reason: reason)
             } catch {
                 guard !Task.isCancelled, !isTerminating else { return }
-                recordStartupFailure(stage: stage, error: error, reason: reason)
+                recordStartupFailure(stage: stage, error: error, reason: reason, attemptedProfile: speechModelProfile)
             }
         }
+        rebuildMenu()
     }
 
     private func recoverPendingDictationsAfterStartup() async {
@@ -12387,12 +12311,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey.onRelease = nil
         hotkey.onReleaseAlternate = nil
         hotkey.onCancel = nil
-        hotkey.onShowHistory = nil
+        hotkey.onShowHistory = { [weak self] in self?.toggleHistoryOverlay() }
         hotkey.onRejectedBusyPress = nil
         hotkey.isRecordingActive = nil
         hotkey.canStartRecording = nil
         hotkey.resetToggleState()
-        hotkey.stop()
+        if hotkey.isListening { keepHistoryShortcutAvailable() }
         if didTouchAudioEngine {
             stopAudioEngineImmediately()
         }
@@ -12417,8 +12341,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rebuildMenu()
     }
 
-    private func updateSpeechModelStartupProgress(_ update: SpeechModelProgressUpdate) {
-        guard startupTask != nil, !isTerminating else { return }
+    private func updateSpeechModelStartupProgress(_ update: SpeechModelProgressUpdate, attemptID: UUID) {
+        guard startupTask != nil, startupAttemptID == attemptID, !isTerminating else { return }
         guard update.title != startupStatusTitle
             || update.fraction != speechModelStartupProgressFraction
             || update.phase != speechModelDownloadPhase
@@ -12434,7 +12358,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rebuildMenu()
     }
 
-    private func recordStartupFailure(stage: StartupFailureStage, error: Error, reason: String) {
+    private func recordStartupFailure(stage: StartupFailureStage, error: Error, reason: String,
+                                      attemptedProfile: SpeechModelProfile? = nil) {
+        if stage == .speechModel, let attemptedProfile,
+           attemptedProfile != settings.speechModelProfile {
+            fallbackSpeechModelProfileAfterStartupFailure = nil
+            reloadSettingsWhenIdle(logDeferral: true)
+            return
+        }
         if stage == .speechModel,
            let fallback = fallbackSpeechModelProfileAfterStartupFailure,
            fallback != settings.speechModelProfile,
@@ -12480,12 +12411,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey.onRelease = nil
         hotkey.onReleaseAlternate = nil
         hotkey.onCancel = nil
-        hotkey.onShowHistory = nil
+        hotkey.onShowHistory = { [weak self] in self?.toggleHistoryOverlay() }
         hotkey.onRejectedBusyPress = nil
         hotkey.isRecordingActive = nil
         hotkey.canStartRecording = nil
         hotkey.resetToggleState()
-        hotkey.stop()
+        keepHistoryShortcutAvailable()
         if didTouchAudioEngine {
             stopAudioEngineImmediately()
         }
@@ -12681,6 +12612,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func recoverRuntimeAfterWakeIfNeeded(reason: String) {
+        guard !settings.dictationPaused else { return }
         guard !systemIsSleeping else { return }
         switch wakeRuntimeRecoveryAction(shouldResumeAfterWake: shouldResumeRuntimeAfterWake,
                                          isTerminating: isTerminating,
@@ -12716,6 +12648,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             recoverRuntimeAfterWakeIfNeeded(reason: reason)
             return
         }
+        guard !waitForAudioStartupPermissions(reason: reason) else { return }
 
         audioInputRecoveryTimer?.invalidate()
         audioInputRecoveryTimer = nil
@@ -12730,12 +12663,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey.onRelease = nil
         hotkey.onReleaseAlternate = nil
         hotkey.onCancel = nil
-        hotkey.onShowHistory = nil
+        hotkey.onShowHistory = { [weak self] in self?.toggleHistoryOverlay() }
         hotkey.onRejectedBusyPress = nil
         hotkey.isRecordingActive = nil
         hotkey.canStartRecording = nil
         hotkey.resetToggleState()
-        hotkey.stop()
+        keepHistoryShortcutAvailable()
         stopAudioEngineImmediately()
         setMenuBarState(.loading)
         rebuildMenu()
@@ -12743,7 +12676,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in
             defer {
                 isRestartingAudioInput = false
+                resumeDeferredSettingsReload()
                 recoverRuntimeAfterWakeIfNeeded(reason: "audio recovery finished after wake")
+                rebuildMenu()
             }
             do {
                 try await startAudioInputWithRetries(reason: reason,
@@ -12760,6 +12695,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: - Permission readiness
+
+    private func waitForAudioStartupPermissions(reason: String) -> Bool {
+        guard AppDistribution.isAppStore else { return false }
+        let missing = missingPermissions()
+        guard !missing.isEmpty else { return false }
+        enterPermissionBlockedState(missing: missing, reason: reason)
+        return true
+    }
 
     private func enterPermissionBlockedState(missing: [Permission]? = nil, reason: String) {
         let missing = missing ?? missingPermissions()
@@ -12795,6 +12738,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey.canStartRecording = nil
         hotkey.resetToggleState()
         hotkey.stop()
+        keepHistoryShortcutAvailable()
 
         logPermissionReadinessWait(missing)
         startPermissionReadinessMonitor(reason: reason)
@@ -12803,7 +12747,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func missingPermissions() -> [Permission] {
-        Permission.allCases.filter { !Permissions.isGranted($0) }
+        #if DEBUG
+        if let missingPermissionsForTesting { return missingPermissionsForTesting }
+        #endif
+        return Permission.allCases.filter { !Permissions.isGranted($0) }
     }
 
     @discardableResult
@@ -12835,12 +12782,21 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func permissionReadinessTimerFired(_ timer: Timer) {
+        guard permissionReadinessTimer === timer, !isTerminating, !systemIsSleeping else { return }
+        guard !settings.dictationPaused else { keepHistoryShortcutAvailable(); return }
+        guard startupTask == nil, !isRestartingAudioInput,
+              !isSwitchingSpeechModel, !isResettingSpeechModelCache else { return }
         guard isCoreRuntimeReady else {
             let missing = missingPermissions()
             guard !missing.isEmpty else {
                 permClickCount.removeAll()
                 stopPermissionReadinessMonitor()
-                rebuildMenu()
+                if isSpeechModelReady, startupFailure?.stage != .speechModel,
+                   !isRecording, recordingAudioStartupID == nil, !isBusy {
+                    startAudioRuntimeAfterWake(reason: "permissions granted")
+                } else {
+                    rebuildMenu()
+                }
                 return
             }
             if logPermissionReadinessWait(missing) {
@@ -12889,19 +12845,35 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func configureStatusItemImage() {
         guard let button = statusItem.button else { return }
-        let configuration = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
-        let image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "SuperDictate")?
-            .withSymbolConfiguration(configuration)
-        image?.isTemplate = true
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            let path = NSBezierPath()
+            path.lineWidth = 1.8
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.move(to: NSPoint(x: 1.5, y: 9))
+            path.curve(to: NSPoint(x: 5.25, y: 14),
+                       controlPoint1: NSPoint(x: 3.25, y: 9),
+                       controlPoint2: NSPoint(x: 3.25, y: 14))
+            path.curve(to: NSPoint(x: 9, y: 9),
+                       controlPoint1: NSPoint(x: 7.25, y: 14),
+                       controlPoint2: NSPoint(x: 7.25, y: 9))
+            path.curve(to: NSPoint(x: 12.75, y: 4),
+                       controlPoint1: NSPoint(x: 10.75, y: 9),
+                       controlPoint2: NSPoint(x: 10.75, y: 4))
+            path.curve(to: NSPoint(x: 16.5, y: 9),
+                       controlPoint1: NSPoint(x: 14.75, y: 4),
+                       controlPoint2: NSPoint(x: 14.75, y: 9))
+            NSColor.black.setStroke()
+            path.stroke()
+            return true
+        }
+        image.isTemplate = true
         templateImage = image
-        recordingImage = image.map { tintedCopy(of: $0, with: settings.recordingHUDRecordingColor.nsColor) }
-        errorImage = image.map { tintedCopy(of: $0, with: .systemYellow) }
+        recordingImage = tintedCopy(of: image, with: settings.recordingHUDRecordingColor.nsColor)
+        errorImage = tintedCopy(of: image, with: .systemYellow)
         button.image = image
         button.imagePosition = .imageOnly
-        if image == nil {
-            button.title = "SD"
-            log("statusItem: waveform symbol unavailable — text fallback")
-        }
+        button.title = ""
         button.toolTip = "SuperDictate"
     }
 
@@ -12909,16 +12881,145 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.menu = nil
         statusItem.button?.target = self
         statusItem.button?.action = #selector(menuBarIconClicked(_:))
+        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem.button?.setAccessibilityLabel("SuperDictate")
         statusItem.button?.toolTip = settings.interfaceLanguage == .russian
-            ? "Открыть панель управления SuperDictate"
-            : "Open SuperDictate Control Panel"
+            ? "SuperDictate: открыть историю\nПравый клик — меню"
+            : "SuperDictate: open history\nRight-click for menu"
         statusItem.length = NSStatusItem.squareLength
         statusItem.isVisible = settings.showInMenuBar
     }
 
     @objc private func menuBarIconClicked(_ sender: NSStatusBarButton) {
+        handleMenuBarClick(sender, event: NSApp.currentEvent)
+    }
+
+    private func handleMenuBarClick(_ sender: NSStatusBarButton, event: NSEvent?) {
+        if let event,
+           event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            let menu = buildMenuBarContextMenu()
+            sender.highlight(true)
+            defer { sender.highlight(false) }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
+        } else {
+            openControlPanelFromAgent()
+        }
+    }
+
+    private func buildMenuBarContextMenu() -> NSMenu {
+        let menu = NSMenu(title: "SuperDictate")
+        menu.autoenablesItems = false
+        let language = settings.interfaceLanguage
+        let history = NSMenuItem(title: localizedText("История", "History", language: language),
+                                 action: #selector(openHistoryFromMenuBar(_:)), keyEquivalent: "")
+        history.target = self
+        menu.addItem(history)
+        let preferences = NSMenuItem(title: localizedText("Настройки", "Settings", language: language),
+                                     action: #selector(showSetupFromHistoryOverlayClicked(_:)), keyEquivalent: ",")
+        preferences.target = self
+        menu.addItem(preferences)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: localizedText("Выйти из SuperDictate", "Quit SuperDictate", language: language),
+                              action: #selector(quitClicked(_:)), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+        return menu
+    }
+
+    @objc private func openHistoryFromMenuBar(_ sender: NSMenuItem) {
         openControlPanelFromAgent()
+    }
+
+    static func diagnoseMenuBar() async throws {
+        NSApp.setActivationPolicy(.accessory)
+        @MainActor final class MenuProbe: NSObject {
+            var menu: NSMenu?
+
+            @objc func didBeginTracking(_ notification: Notification) {
+                guard let menu = notification.object as? NSMenu, menu.title == "SuperDictate" else { return }
+                self.menu = menu
+            }
+
+            @objc func cancelMenu(_ timer: Timer) {
+                menu?.cancelTrackingWithoutAnimation()
+            }
+        }
+        let suite = "com.local.superdictate.menu-bar-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let settings = Settings(defaults: defaults)
+        settings.checkForUpdates = false
+        settings.interfaceLanguage = .russian
+        let owner = ParakeyApp(settings: settings)
+        owner.publishesRuntimeState = false
+        owner.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let previous = NSWorkspace.shared.frontmostApplication
+        let probe = MenuProbe()
+        NotificationCenter.default.addObserver(probe, selector: #selector(MenuProbe.didBeginTracking(_:)),
+            name: NSMenu.didBeginTrackingNotification, object: nil)
+        defer {
+            NotificationCenter.default.removeObserver(probe)
+            owner.historyOverlayWindow?.orderOut(nil)
+            NSApp.windows.filter { $0.title == "Настройки SuperDictate" }.forEach { $0.orderOut(nil) }
+            owner.stopHistoryOverlayDismissMonitoring()
+            owner.historyControls.shutdown()
+            NSStatusBar.system.removeStatusItem(owner.statusItem)
+            defaults.removePersistentDomain(forName: suite)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { previous?.activate() }
+        }
+        owner.configureStatusItemImage()
+        owner.updateMenuBarVisibility()
+        guard let button = owner.statusItem.button, let window = button.window,
+              owner.templateImage?.isTemplate == true,
+              owner.templateImage?.size == NSSize(width: 18, height: 18),
+              owner.recordingImage?.isTemplate == false, owner.errorImage?.isTemplate == false else {
+            throw localSpeechError("Menu bar icon did not preserve its template and recording states")
+        }
+        let clickEvents: NSEvent.EventTypeMask = [.leftMouseUp, .rightMouseUp]
+        let configuredEvents = button.sendAction(on: clickEvents)
+        guard configuredEvents & Int(clickEvents.rawValue) == Int(clickEvents.rawValue) else {
+            throw localSpeechError("The menu bar button is not configured for both mouse buttons")
+        }
+        func click(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags = []) throws {
+            let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 0) else {
+                throw localSpeechError("Could not create native menu bar button events")
+            }
+            let cancel = Timer(timeInterval: 0.05, target: probe,
+                selector: #selector(MenuProbe.cancelMenu(_:)), userInfo: nil, repeats: true)
+            RunLoop.main.add(cancel, forMode: .eventTracking)
+            defer { cancel.invalidate() }
+            owner.handleMenuBarClick(button, event: event)
+        }
+        try click(.rightMouseUp)
+        guard let menu = probe.menu, !owner.historyOverlayPresented,
+              menu.items.map(\.title) == ["История", "Настройки", "", "Выйти из SuperDictate"],
+              menu.items[3].target === owner, menu.items[3].action == #selector(quitClicked(_:)) else {
+            throw localSpeechError("Right-click did not open the native quick access menu: menu=\(probe.menu?.title ?? "none") history=\(owner.historyOverlayPresented)")
+        }
+        probe.menu = nil
+        owner.updateMenuBarVisibility()
+        try click(.leftMouseUp, modifiers: .control)
+        guard probe.menu != nil, !owner.historyOverlayPresented else {
+            throw localSpeechError("Control-click did not open the menu after a status refresh")
+        }
+        try click(.leftMouseUp)
+        guard owner.historyOverlayPresented, owner.historyOverlayWindow?.isVisible == true else {
+            throw localSpeechError("A normal menu bar click did not open history")
+        }
+        menu.performActionForItem(at: 1)
+        guard NSApp.windows.contains(where: { $0.title == "Настройки SuperDictate" && $0.isVisible }) else {
+            throw localSpeechError("The menu settings action did not open the existing settings window")
+        }
+        menu.performActionForItem(at: 0)
+        guard owner.historyOverlayPresented else {
+            throw localSpeechError("The menu history action did not open history")
+        }
+        guard !owner.didTouchAudioEngine, !owner.audio.isRunning else {
+            throw localSpeechError("Menu bar navigation unexpectedly started the microphone")
+        }
+        print("MENU_BAR native_menu=true right_click_route=true control_click_route=true left_click_route=true settings=true history=true quit_route=true template_icon=true no_microphone=true")
     }
 
     private func tintedCopy(of source: NSImage, with color: NSColor) -> NSImage {
@@ -12970,6 +13071,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func startRecordingLevelMeter(initialContext: InsertionTargetQueryContext?) {
+        cancelRecordingHUDPreview()
+        recordingHUDScreenID = screenForRecordingHUD().deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
         recordingLevelTimer?.invalidate()
         recordingLevelTimer = nil
         recordingVisualLevel = 0
@@ -12985,8 +13088,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recordingHUDRetargetWorkItem = nil
         recordingHUDTargetSessionToken &+= 1
         recordingHUDTargetQueryInFlight = false
-        recordingHUDWaitingForInitialTarget = settings.showRecordingWaveform && selectedRecordingHUDNotchGeometry() == nil
-        if settings.showRecordingWaveform, selectedRecordingHUDNotchGeometry() != nil {
+        recordingHUDWaitingForInitialTarget = settings.showRecordingWaveform && recordingWaveGeometry() == nil
+        if settings.showRecordingWaveform, recordingWaveGeometry() != nil {
             showRecordingHUD(mode: .recording, level: 0)
         }
         recordingHUDTargetStabilizer.reset(initialApplicationPID: initialContext?.applicationPID)
@@ -13000,7 +13103,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         RunLoop.main.add(timer, forMode: .common)
         recordingLevelTimer = timer
 
-        if let initialContext {
+        if recordingWaveGeometry() != nil {
+            recordingHUDWaitingForInitialTarget = false
+        } else if let initialContext {
             requestRecordingHUDTarget(context: initialContext, isInitial: true)
         } else {
             recordingHUDWaitingForInitialTarget = false
@@ -13042,8 +13147,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stopRecordingLevelMeter()
             return
         }
-        if selectedRecordingHUDNotchGeometry() != nil {
-            refreshRecordingHUDInsertionTargetIfNeeded(at: ProcessInfo.processInfo.systemUptime)
+        if recordingWaveGeometry() != nil {
             if settings.showRecordingWaveform {
                 if recordingHUDPanel?.isVisible != true {
                     showRecordingHUD(mode: .recording, level: 0)
@@ -13079,7 +13183,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private var recordingHUDExpandedSize: NSSize {
-        selectedRecordingHUDNotchGeometry()?.frame.size ?? settings.recordingHUDSize.expandedSize
+        recordingWaveGeometry()?.frame.size ?? settings.recordingHUDSize.expandedSize
     }
 
     private func showRecordingHUD(mode: RecordingHUDMode,
@@ -13099,7 +13203,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             animateRecordingHUDIn(panel)
         } else {
             recordingHUDAnimationToken += 1
-            stopRecordingHUDRevealAnimation(finish: selectedRecordingHUDNotchGeometry() == nil)
+            stopRecordingHUDRevealAnimation(finish: recordingWaveGeometry() == nil)
             panel.alphaValue = 1
             recordingHUDView?.revealProgress = 1
             panel.setFrame(recordingHUDFrame(size: recordingHUDExpandedSize), display: true)
@@ -13119,6 +13223,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showTranscribingHUD() {
+        cancelRecordingHUDPreview()
         guard settings.showRecordingWaveform else { return }
         recordingHUDTranscribingStartedAt = ProcessInfo.processInfo.systemUptime
         if recordingHUDPanel?.isVisible == true {
@@ -13174,7 +13279,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                        display: false)
         startRecordingHUDRevealAnimation(from: recordingHUDView?.revealProgress ?? 1,
                                          to: 0,
-                                         duration: selectedRecordingHUDNotchGeometry() == nil ? RECORDING_HUD_ANIMATE_OUT_SECONDS : NotchGlowHostView.departureDuration) { [weak panel, weak self] in
+                                         duration: recordingWaveGeometry() == nil ? RECORDING_HUD_ANIMATE_OUT_SECONDS : NotchGlowHostView.departureDuration) { [weak panel, weak self] in
             guard let self, let panel else { return }
             guard self.recordingHUDAnimationToken == token else { return }
             panel.orderOut(nil)
@@ -13191,7 +13296,76 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.lastRecordingHUDTargetRefreshAt = nil
             self.stopRecordingHUDTargetTracking(clearTarget: true)
             self.stopRecordingHUDMotion()
+            self.recordingHUDScreenID = nil
         }
+    }
+
+    private func recordingWaveGeometry() -> NotchHUDGeometry? {
+        let screen = recordingHUDScreenID.flatMap { identifier in
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == identifier
+            }
+        }
+        if recordingHUDPreviewID != nil, let screen { return NotchHUDGeometry.on(screen) }
+        return selectedRecordingHUDNotchGeometry(on: screen)
+    }
+
+    private func cancelRecordingHUDPreview() {
+        guard recordingHUDPreviewID != nil else { return }
+        recordingHUDPreviewTask?.cancel()
+        recordingHUDPreviewTask = nil
+        recordingHUDPreviewID = nil
+        recordingHUDAnimationToken += 1
+        stopRecordingHUDRevealAnimation(finish: false)
+        recordingHUDPanel?.orderOut(nil)
+        recordingHUDView?.revealProgress = 0
+        stopRecordingHUDMotion()
+        recordingHUDScreenID = nil
+    }
+
+    private func previewTopCapsuleOnExternalDisplay() -> String {
+        guard !isRecording, recordingAudioStartupID == nil, !isBusy,
+              audioFileTranscriptionTask == nil, !isTerminating else { return "busy" }
+        guard settings.showRecordingWaveform else { return "visual-disabled" }
+        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top == 0 }),
+              let identifier = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              NotchHUDGeometry.on(screen) != nil else { return "no-display-without-notch" }
+        cancelRecordingHUDPreview()
+        let previewID = UUID()
+        recordingHUDPreviewID = previewID
+        recordingHUDScreenID = identifier
+        showRecordingHUD(mode: .recording, level: 0)
+        let animationToken = recordingHUDAnimationToken
+        log("top capsule preview: display=\(screen.localizedName) id=\(identifier) microphone=false")
+        recordingHUDPreviewTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.recordingHUDPreviewID == previewID {
+                    self.recordingHUDPreviewTask = nil
+                    self.recordingHUDPreviewID = nil
+                }
+            }
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled, self.recordingHUDPreviewID == previewID {
+                let age = ProcessInfo.processInfo.systemUptime - startedAt
+                guard age < 13, !self.isRecording, !self.isBusy,
+                      self.recordingHUDAnimationToken == animationToken else { break }
+                let mode: RecordingHUDMode = age < 10 ? .recording : .transcribing
+                let level: Float = age >= 3 && age < 10
+                    ? Float(0.28 + 0.42 * pow(sin(age * 4.3), 2)) : 0
+                self.updateRecordingHUD(mode: mode, level: level)
+                do { try await Task.sleep(nanoseconds: 33_333_333) }
+                catch { return }
+            }
+            guard self.recordingHUDPreviewID == previewID,
+                  self.recordingHUDAnimationToken == animationToken,
+                  !self.isRecording, !self.isBusy else { return }
+            self.hideRecordingHUD()
+            do { try await Task.sleep(nanoseconds: 500_000_000) }
+            catch { return }
+            log("top capsule preview: finished display=\(screen.localizedName)")
+        }
+        return "previewing display=\(screen.localizedName) id=\(identifier) duration=13.5s microphone=false"
     }
 
     private func startRecordingHUDMotion() {
@@ -13231,7 +13405,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastRecordingHUDMotionAt = now
 
         advanceRecordingHUDRevealAnimation(at: now)
-        if let geometry = selectedRecordingHUDNotchGeometry() {
+        if let geometry = recordingWaveGeometry() {
             if recordingHUDView?.notchGeometry != geometry {
                 recordingHUDView?.notchGeometry = geometry
                 recordingHUDPanel?.level = .statusBar
@@ -13280,10 +13454,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
-        if selectedRecordingHUDNotchGeometry() != nil { panel.animationBehavior = .none }
+        if recordingWaveGeometry() != nil { panel.animationBehavior = .none }
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
-        panel.level = selectedRecordingHUDNotchGeometry() == nil ? .floating : .statusBar
+        panel.level = recordingWaveGeometry() == nil ? .floating : .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         recordingHUDView = view
         return panel
@@ -13291,7 +13465,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func configureRecordingHUDView(_ view: RecordingHUDView) {
         view.notchPalette = settings.notchGlowPalette
-        view.notchGeometry = selectedRecordingHUDNotchGeometry()
+        view.notchGeometry = recordingWaveGeometry()
         recordingHUDPanel?.level = view.notchGeometry == nil ? .floating : .statusBar
         view.visualScale = settings.recordingHUDSize.visualScale
         view.recordingColor = settings.recordingHUDRecordingColor.nsColor
@@ -13431,6 +13605,615 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                      cueCount, cueFrames, maxRaw, maxMeter))
     }
 
+    static func diagnoseFirstRun(hold: TimeInterval = 0, previewPermissions: Bool = false,
+                                 liveInsertion: Bool = false) async throws {
+        NSApp.setActivationPolicy(.accessory)
+        let previous = NSWorkspace.shared.frontmostApplication
+        let suite = "com.local.superdictate.first-run-preview.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let settings = Settings(defaults: defaults)
+        let owner = ParakeyApp(settings: settings)
+        owner.publishesRuntimeState = false
+        owner.firstRunActive = settings.beginFirstRunIfNeeded()
+        owner.firstRunStartupTriggered = true
+        owner.firstRunMissingPermissionsOverride = [.microphone]
+        defer {
+            owner.firstRunRefreshTimer?.invalidate()
+            owner.closeHistoryOverlay()
+            owner.historyControls.shutdown()
+            defaults.removePersistentDomain(forName: suite)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { previous?.activate() }
+        }
+        owner.showHistoryOverlay()
+        owner.firstRunRefreshTimer?.invalidate()
+        owner.firstRunRefreshTimer = nil
+        guard let panel = owner.historyOverlayWindow, let view = owner.firstRunView,
+              panel.isVisible, owner.historyArchiveView == nil else {
+            throw localSpeechError("First run did not use the main glass panel")
+        }
+        let originalFrame = panel.frame
+        func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap { descendants($0) } }
+        func verifyLayout() throws {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            view.layoutSubtreeIfNeeded()
+            for child in descendants(view) where !child.isHiddenOrHasHiddenAncestor
+                && (child is NSTextField || child is NSButton || child is NSProgressIndicator) {
+                let rect = child.convert(child.bounds, to: view)
+                guard rect.width > 0, rect.height > 0, view.bounds.insetBy(dx: -1, dy: -1).contains(rect) else {
+                    throw localSpeechError("First-run control is clipped: \(type(of: child)) \(rect) in \(view.bounds)")
+                }
+            }
+            guard panel.frame == originalFrame else { throw localSpeechError("First-run steps changed the window size") }
+        }
+        func click(_ button: NSButton) throws {
+            guard button.isEnabled else { throw localSpeechError("First-run action is disabled") }
+            let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1),
+                  let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime + 0.02, windowNumber: panel.windowNumber, context: nil,
+                eventNumber: 2, clickCount: 1, pressure: 0) else {
+                throw localSpeechError("Cannot prepare a first-run click")
+            }
+            NSApp.postEvent(up, atStart: true)
+            NSApp.sendEvent(down)
+        }
+        let continueAction = view.onContinue
+        var actions = 0
+        view.onContinue = { actions += 1 }
+        var state = view.presentation!
+        for permission in Permission.allCases {
+            state.permission = permission
+            state.permissionRequested = permission != .microphone
+            view.update(state)
+            try verifyLayout()
+        }
+        try click(view.primaryButton)
+        guard actions == 1 else { throw localSpeechError("First-run permission button did not receive its click") }
+        state.step = .model
+        state.modelName = SpeechModelProfile.productionDefault.shortName
+        state.preparing = true
+        for fraction in [Double?.none, 0.42] {
+            state.progress = fraction
+            state.progressDetail = "Скачано 42 МБ из 100 МБ"
+            view.update(state)
+            try verifyLayout()
+            guard !view.primaryButton.isEnabled else { throw localSpeechError("Model preparation can be launched twice") }
+        }
+        state.preparing = false
+        state.failure = String(repeating: "Сеть недоступна. Проверьте подключение и повторите скачивание. ", count: 5)
+        view.update(state)
+        try verifyLayout()
+        try click(view.primaryButton)
+        guard actions == 2 else { throw localSpeechError("First-run retry action is unavailable") }
+        let settingsAction = view.onSettings
+        var settingsClicks = 0
+        view.onSettings = { settingsClicks += 1 }
+        guard let modelSettings = descendants(view).compactMap({ $0 as? NSButton })
+            .first(where: { $0.title == "Другие модели" }) else {
+            throw localSpeechError("Alternative models are unreachable during initial setup")
+        }
+        try click(modelSettings)
+        guard settingsClicks == 1 else { throw localSpeechError("The model settings action did not receive its click") }
+        view.onSettings = settingsAction
+        owner.firstRunMissingPermissionsOverride = []
+        owner.isReady = true
+        owner.refreshFirstRun()
+        guard view.presentation?.step == .trial, panel.makeFirstResponder(view.trialField),
+              let editor = view.trialField.currentEditor() as? NSTextView else {
+            throw localSpeechError("The trial did not focus its native text field")
+        }
+        if liveInsertion {
+            try await Task.sleep(for: .milliseconds(200))
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+                  panel.isKeyWindow, panel.occlusionState.contains(.visible),
+                  panel.firstResponder === editor,
+                  TextInserter.insert("Это моя первая диктовка.") else {
+                throw localSpeechError("The trial was not ready for native text insertion")
+            }
+            let deadline = Date(timeIntervalSinceNow: 0.5)
+            while editor.string != "Это моя первая диктовка.", Date() < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard editor.string == "Это моя первая диктовка." else {
+                throw localSpeechError("Dictation text did not reach the trial field through the normal insertion path")
+            }
+        } else {
+            editor.insertText("Это моя первая диктовка.", replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        state = view.presentation!
+        state.recording = true
+        view.update(state)
+        try verifyLayout()
+        guard !view.primaryButton.isEnabled, editor.string == "Это моя первая диктовка." else {
+            throw localSpeechError("Recording replaced the trial input or allowed premature completion")
+        }
+        state.recording = false
+        state.transcribing = true
+        view.update(state)
+        guard !view.primaryButton.isEnabled, panel.firstResponder === editor else {
+            throw localSpeechError("Transcription stole focus from the trial field")
+        }
+        state.transcribing = false
+        state.language = .english
+        view.update(state)
+        try verifyLayout()
+        state.language = .russian
+        view.update(state)
+        panel.makeFirstResponder(nil)
+        owner.closeHistoryOverlay()
+        guard owner.firstRunActive, !settings.firstRunCompleted else {
+            throw localSpeechError("Closing setup incorrectly marked it complete")
+        }
+        owner.showHistoryOverlay()
+        owner.firstRunRefreshTimer?.invalidate()
+        owner.firstRunRefreshTimer = nil
+        guard owner.firstRunView === view, view.trialField.stringValue == "Это моя первая диктовка." else {
+            throw localSpeechError("Reopening setup lost the trial input")
+        }
+        view.onContinue = continueAction
+        if hold > 0 {
+            if previewPermissions {
+                state = FirstRunPresentation()
+                state.permission = .microphone
+                view.update(state)
+            }
+            print("FIRST_RUN_PREVIEW pid=\(getpid()) window=\(panel.windowNumber)")
+            fflush(stdout)
+            try await Task.sleep(for: .seconds(hold))
+            owner.refreshFirstRun()
+        }
+        try click(view.primaryButton)
+        guard settings.firstRunCompleted, !owner.firstRunActive, owner.historyArchiveView != nil,
+              owner.historyOverlayWindow === panel, !owner.didTouchAudioEngine else {
+            throw localSpeechError("Completing setup did not open history in the same window")
+        }
+        let archive = owner.historyArchiveView!
+        var ready = HistoryControlState()
+        ready.configureShortcuts(dictation: settings.configuredHotkey, completion: nil,
+            triggerMode: settings.triggerMode, primaryCompletion: settings.primaryCompletionBehavior)
+        archive.updateControls(ready)
+        archive.update(entries: [], resetSearch: true)
+        guard descendants(archive).compactMap({ $0 as? NSTextField }).contains(where: {
+            !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.contains(ready.shortcuts[0].accessibilityLabel)
+        }) else { throw localSpeechError("Empty history does not show the configured dictation shortcut") }
+        print("FIRST_RUN same_panel=true sequential_permissions=true progress=true retry_click=true native_trial_field=true live_insertion=\(liveInsertion) focus_preserved=true resume=true persistent_completion=true no_microphone=true no_permission_requests=true")
+    }
+
+    static func diagnoseStatistics(exportDirectory: URL? = nil) async throws {
+        NSApp.setActivationPolicy(.accessory)
+        let suite = "com.local.superdictate.statistics-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let settings = Settings(defaults: defaults)
+        settings.checkForUpdates = false
+        settings.interfaceLanguage = .russian
+        let owner = ParakeyApp(settings: settings)
+        owner.publishesRuntimeState = false
+        owner.latestRuntimeState = AgentRuntimeState(status: "ready", detail: "", updatedAt: Date().timeIntervalSince1970,
+            pid: getpid(), isReady: true, isRecording: false, isTranscribing: false,
+            speechModelReady: true, missingPermissions: [], hotkeyName: "Right Command", triggerMode: "toggle")
+        owner.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        owner.statusItem.isVisible = false
+        let previous = NSWorkspace.shared.frontmostApplication
+        defer {
+            owner.historyOverlayWindow?.orderOut(nil)
+            owner.statisticsOverlayWindow?.orderOut(nil)
+            owner.stopHistoryOverlayDismissMonitoring()
+            owner.stopStatisticsOverlayDismissMonitoring()
+            owner.historyControls.shutdown()
+            NSStatusBar.system.removeStatusItem(owner.statusItem)
+            defaults.removePersistentDomain(forName: suite)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { previous?.activate() }
+        }
+        guard !settings.usageStatisticsEnabled else { throw localSpeechError("Statistics must default to off") }
+        owner.importDictationUsageFromLogIfNeeded()
+        owner.recordDictationUsage(text: "Не считать", audioSeconds: 5, asrSeconds: 0.1)
+        guard settings.dailyDictationUsage.isEmpty, settings.didImportDictationUsageLog else {
+            throw localSpeechError("Disabled statistics recorded or imported usage")
+        }
+        let calendar = Calendar.current
+        let now = Date()
+        let prior = calendar.date(byAdding: .day, value: -1, to: now)!
+        let saved = [DailyDictationUsage(day: dictationUsageDayKey(for: prior, calendar: calendar),
+            dictationCount: 2, characterCount: 180, audioSeconds: 25, asrSeconds: 0.3)]
+        settings.dailyDictationUsage = saved
+        owner.history = [TranscriptHistoryEntry(text: "История сохраняется", transcriptionDurationSeconds: 0.1)]
+        settings.recentTranscriptEntries = owner.history
+        owner.showHistoryOverlay()
+        owner.stopHistoryOverlayDismissMonitoring()
+        guard let archive = owner.historyArchiveView,
+              archive.actionButtons.filter({ !$0.isHidden }).count == 2 else {
+            throw localSpeechError("Disabled statistics did not hide its history button")
+        }
+        func verifyToolbar() throws {
+            guard let surface = owner.historyOverlayWindow?.contentView else { throw localSpeechError("History surface is missing") }
+            surface.layoutSubtreeIfNeeded()
+            let buttons = archive.actionButtons.filter { !$0.isHidden }
+            let frames = buttons.map { $0.convert($0.bounds, to: surface) }
+            for (button, frame) in zip(buttons, frames) {
+                let hit = surface.hitTest(NSPoint(x: frame.midX, y: frame.midY))
+                guard hit === button || hit?.isDescendant(of: button) == true else {
+                    throw localSpeechError("Statistics visibility changed the history toolbar hit target")
+                }
+            }
+            guard zip(frames, frames.dropFirst()).allSatisfy({ abs($1.minX - $0.maxX - 14) < 0.5 }),
+                  abs((frames.last?.maxX ?? 0) - surface.bounds.maxX + 20) < 0.5 else {
+                throw localSpeechError("The history toolbar retained a gap after hiding statistics")
+            }
+        }
+        try verifyToolbar()
+        try owner.historyControls.exerciseUsageStatisticsSwitch(true)
+        guard Settings(defaults: defaults).usageStatisticsEnabled,
+              archive.actionButtons.filter({ !$0.isHidden }).count == 3 else {
+            throw localSpeechError("Enabling statistics did not persist and restore its history button")
+        }
+        try verifyToolbar()
+        owner.recordDictationUsage(text: "Проверка", audioSeconds: 6, asrSeconds: 0.2, at: now)
+        let recorded = settings.dailyDictationUsage
+        guard recorded.count == 2, recorded.last?.characterCount == "Проверка".count,
+              recorded.first == saved.first else { throw localSpeechError("Enabled statistics did not preserve and append totals") }
+        archive.actionButtons.first { $0.tag == HistoryArchiveView.Action.statistics.rawValue }?.performClick(nil)
+        guard let view = owner.statisticsView, owner.statisticsOverlayPresented,
+              view.snapshot.days.last?.usage.characterCount == "Проверка".count else {
+            throw localSpeechError("The history button did not open statistics including today")
+        }
+        view.periodControl.selectedSegment = 1
+        NSApp.sendAction(view.periodControl.action!, to: view.periodControl.target, from: view.periodControl)
+        view.measureControl.selectedSegment = 1
+        NSApp.sendAction(view.measureControl.action!, to: view.measureControl.target, from: view.measureControl)
+        guard view.snapshot.days.count == 30, view.chart.showsSpeechTime else {
+            throw localSpeechError("Statistics period or metric controls did not update the graph")
+        }
+        owner.recordDictationUsage(text: "Ещё", audioSeconds: 3, asrSeconds: 0.1, at: now)
+        guard view.snapshot.days.count == 30, view.chart.showsSpeechTime,
+              view.snapshot.totalDictations == 4 else { throw localSpeechError("Live statistics lost its selected period or metric") }
+        if let exportDirectory { try UsageStatisticsView.verifyLayouts(exportDirectory: exportDirectory) }
+        view.backButton.performClick(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        guard owner.historyOverlayPresented else { throw localSpeechError("Statistics back navigation did not return to history") }
+        try owner.historyControls.exerciseUsageStatisticsSwitch(false)
+        try verifyToolbar()
+        let retained = settings.dailyDictationUsage
+        owner.recordDictationUsage(text: "Не учитывать", audioSeconds: 20, asrSeconds: 0.5)
+        owner.importDictationUsageFromLogIfNeeded()
+        owner.showStatisticsOverlay()
+        guard !Settings(defaults: defaults).usageStatisticsEnabled, settings.dailyDictationUsage == retained,
+              settings.recentTranscriptEntries == owner.history, !owner.statisticsOverlayPresented,
+              archive.actionButtons.filter({ !$0.isHidden }).count == 2,
+              !owner.didTouchAudioEngine, !owner.audio.isRunning else {
+            throw localSpeechError("Disabling statistics changed saved data, history, or microphone state")
+        }
+        print("STATISTICS default_off=true native_settings_save=true opt_in_persisted=true hidden_button=true counters_guarded=true data_retained=true history_retained=true no_backfill=true today=true periods=true metric_switch=true live_refresh=true back_navigation=true no_microphone=true")
+    }
+
+    static func diagnoseSpotlightPanels(hold: TimeInterval = 0, recording: Bool = false) async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let previous = NSWorkspace.shared.frontmostApplication
+        let suite = "com.local.superdictate.history-preview.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let settings = Settings(defaults: defaults)
+        settings.usageStatisticsEnabled = true
+        settings.checkForUpdates = false
+        let owner = ParakeyApp(settings: settings)
+        owner.publishesRuntimeState = false
+        owner.history = (0..<96).map { index in
+            TranscriptHistoryEntry(text: index == 73 ? "Маяк — найденная запись" :
+                "Запись \(index). \(String(repeating: "Текст для проверки истории и длинных строк. ", count: 3))",
+                transcriptionDurationSeconds: 0.2)
+        }
+        defer {
+            owner.isRecording = false
+            owner.stopRecordingLevelMeter()
+            _ = owner.audio.endRecording()
+            owner.audio.stopEngine()
+            if let item = owner.statusItem { NSStatusBar.system.removeStatusItem(item) }
+            owner.historyOverlayWindow?.orderOut(nil)
+            owner.statisticsOverlayWindow?.orderOut(nil)
+            owner.stopHistoryOverlayDismissMonitoring()
+            owner.stopStatisticsOverlayDismissMonitoring()
+            owner.historyControls.shutdown()
+            defaults.removePersistentDomain(forName: suite)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { previous?.activate() }
+        }
+        if recording {
+            owner.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            owner.statusItem.isVisible = false
+            try owner.audio.startRecording(inputDevicePreference: owner.settings.inputDevice)
+            owner.isRecording = true
+            owner.startRecordingLevelMeter(initialContext: nil)
+        }
+        owner.toggleHistoryOverlay()
+        var controls = HistoryControlState()
+        controls.showsStatistics = true
+        owner.historyArchiveView?.updateControls(controls)
+        owner.stopHistoryOverlayDismissMonitoring()
+        let initialSearchFocus = owner.historyOverlayWindow?.firstResponder is NSTextView
+        let targetFrame = owner.historyOverlayFrame()
+        guard let initialPanelFrame = owner.historyOverlayWindow?.frame,
+              abs(initialPanelFrame.minX-targetFrame.minX) < 0.6,
+              abs(initialPanelFrame.minY-targetFrame.minY) < 0.6,
+              initialPanelFrame.size == targetFrame.size,
+              owner.historyOverlayWindow?.animationBehavior == .utilityWindow else {
+            throw localSpeechError("History did not use native utility window animation at its final frame: actual=\(String(describing: owner.historyOverlayWindow?.frame)) expected=\(targetFrame)")
+        }
+        guard let initialSurface = owner.historyOverlayWindow?.contentView as? SpotlightPanelSurface,
+              abs(initialSurface.bounds.width-initialPanelFrame.width) < 0.6,
+              abs(initialSurface.contentView.frame.width-initialPanelFrame.width) < 0.6,
+              abs((initialSurface.subviews.first?.frame.width ?? 0)-initialPanelFrame.width) < 0.6 else {
+            throw localSpeechError("Expanded history is clipped by an unresized glass surface")
+        }
+        owner.historyArchiveView?.searchField.isEditable = false
+        owner.historyArchiveView?.searchField.target = nil
+        owner.historyArchiveView?.searchField.delegate = nil
+        owner.historyArchiveView?.onCopy = { _ in }
+        owner.historyArchiveView?.onDelete = { _ in }
+        owner.historyArchiveView?.onAction = { _ in }
+        owner.historyArchiveView?.onClose = nil
+        for _ in 0..<24 {
+            try await Task.sleep(for: .milliseconds(10))
+            guard owner.historyOverlayWindow?.frame == initialPanelFrame,
+                  owner.historyOverlayWindow?.contentView?.layer?.animation(forKey: "spotlight.presentation") == nil else {
+                throw localSpeechError("History has a custom frame or layer entrance animation")
+            }
+        }
+        print("SPOTLIGHT_ARRIVAL native_utility_window=true fixed_frame=true custom_layer_animation=false")
+        try await Task.sleep(for: .milliseconds(450))
+        guard let panel = owner.historyOverlayWindow,
+              let surface = panel.contentView as? SpotlightPanelSurface,
+              let archive = owner.historyArchiveView,
+              panel.isVisible, initialSearchFocus, panel.frame == initialPanelFrame else {
+            throw localSpeechError("History hotkey handler failed to show and focus its native panel")
+        }
+        archive.searchField.isEditable = false
+        archive.searchField.target = nil
+        archive.searchField.delegate = nil
+        archive.onClose = nil
+        archive.onAction = { _ in }
+        let originalFrame = panel.frame
+        func verifyRows(_ count: Int) throws {
+            surface.layoutSubtreeIfNeeded()
+            archive.layoutSubtreeIfNeeded()
+            guard archive.tableView.numberOfRows == count,
+                  archive.tableView.frame.width > 300,
+                  abs(archive.tableView.frame.width-archive.scrollView.contentSize.width) < 1,
+                  abs(archive.scrollView.frame.maxY-archive.headerSeparator.alignmentRect(forFrame: archive.headerSeparator.frame).minY) < 0.5,
+                  archive.actionButtons.count == 3,
+                  archive.actionButtons.allSatisfy({ archive.bounds.contains($0.convert($0.bounds, to: archive)) }),
+                  archive.searchField.frame.width > 300, panel.frame == originalFrame else {
+                throw localSpeechError("Native history collapsed after reloading: rows=\(archive.tableView.numberOfRows), table=\(archive.tableView.frame), viewport=\(archive.scrollView.contentSize), bounds=\(archive.bounds), search=\(archive.searchField.frame), buttons=\(archive.actionButtons.map { $0.convert($0.bounds, to: archive) }), panel=\(panel.frame == originalFrame)")
+            }
+            if count > 0 {
+                let cell = archive.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? HistoryArchiveCell
+                cell?.layoutSubtreeIfNeeded()
+                guard let cell, cell.frame.width > 300, cell.titleLabel.frame.width > 240,
+                      !cell.titleLabel.stringValue.isEmpty else {
+                    throw localSpeechError("A visible history cell has no usable text width")
+                }
+                let textRect = cell.titleLabel.alignmentRect(forFrame: cell.titleLabel.frame)
+                guard abs((textRect.minX-cell.bounds.minX)-(cell.bounds.maxX-textRect.maxX)) < 0.5 else {
+                    throw localSpeechError("History text has unequal leading and trailing insets")
+                }
+
+            }
+        }
+        try verifyRows(96)
+        guard !archive.headerSeparator.isHidden else { throw localSpeechError("History divider must be visible at the top") }
+        var toolbarActions: [HistoryArchiveView.Action] = []
+        archive.onAction = { toolbarActions.append($0) }
+        for case let button as HistoryToolbarActionButton in archive.actionButtons {
+            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: surface)
+            let hit = surface.hitTest(center)
+            guard hit === button || hit?.isDescendant(of: button) == true else {
+                throw localSpeechError("History toolbar click hits tag \((hit as? NSButton)?.tag ?? -1) instead of \(button.tag); frames=\(archive.actionButtons.map { $0.convert($0.bounds, to: surface) })")
+            }
+            guard let enter = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0,
+                                                  windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else {
+                throw localSpeechError("Cannot prepare toolbar hover")
+            }
+            button.mouseEntered(with: enter)
+            let location = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
+                  let up = NSEvent.mouseEvent(with: .leftMouseUp, location: location, modifierFlags: [],
+                                              timestamp: ProcessInfo.processInfo.systemUptime+0.01,
+                                              windowNumber: panel.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0) else {
+                throw localSpeechError("Cannot prepare toolbar click")
+            }
+            NSApp.postEvent(up, atStart: true)
+            NSApp.postEvent(down, atStart: true)
+            let deadline = Date(timeIntervalSinceNow: 0.2)
+            while let event = NSApp.nextEvent(matching: .any, until: deadline, inMode: .default, dequeue: true) {
+                NSApp.sendEvent(event)
+                if Date() >= deadline { break }
+            }
+            button.mouseExited(with: enter)
+        }
+        guard toolbarActions == [.importAudio, .statistics, .settings] else { throw localSpeechError("History toolbar actions are not connected: \(toolbarActions)") }
+        archive.onAction = { _ in }
+        print("SPOTLIGHT_PANEL glass=\(surface.usesLiquidGlass) native_table=true rows=96 window=\(panel.windowNumber)")
+        fflush(stdout)
+        if hold > 0 { try await Task.sleep(for: .seconds(hold)) }
+        let sequence = owner.audio.latestRecordingLevelSnapshot(forNotch: true).sequence
+        archive.tableView.scrollRowToVisible(95)
+        try await Task.sleep(for: .milliseconds(120))
+        guard archive.scrollView.contentView.bounds.minY > 0, !archive.headerSeparator.isHidden else { throw localSpeechError("Archive cannot scroll to its last row") }
+        archive.searchField.stringValue = "маяк"
+        archive.searchChanged(archive.searchField)
+        try verifyRows(1)
+        guard !archive.headerSeparator.isHidden else { throw localSpeechError("History divider disappeared after search reset") }
+        guard archive.visibleArchiveIndices == [73],
+              let cell = archive.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? HistoryArchiveCell else {
+            throw localSpeechError("Search returned the wrong archive entry")
+        }
+        var deletedIndex: Int?
+        var copiedText: String?
+        var copyHapticCount = 0
+        let nativeCopyHaptic = archive.onCopyHaptic
+        archive.onCopyHaptic = { copyHapticCount += 1 }
+        archive.onDelete = { deletedIndex = $0 }
+        archive.onCopy = { copiedText = $0 }
+        let rowCenter = archive.tableView.convert(NSPoint(x: cell.frame.midX, y: cell.frame.midY), to: nil)
+        guard let contextEvent = NSEvent.mouseEvent(with: .rightMouseDown, location: rowCenter, modifierFlags: [],
+                                                    timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                                    eventNumber: 0, clickCount: 1, pressure: 0),
+              let deleteMenu = archive.tableView.menu(for: contextEvent), deleteMenu.items.count == 1 else {
+            throw localSpeechError("History contextual deletion is unavailable")
+        }
+        deleteMenu.performActionForItem(at: 0)
+        var copyCompletions = 0
+        archive.onClose = { copyCompletions += 1 }
+        let textPoint = cell.titleLabel.convert(NSPoint(x: 20, y: cell.titleLabel.bounds.midY), to: surface)
+        guard surface.hitTest(textPoint) === archive.tableView else {
+            throw localSpeechError("Transcript text still intercepts history clicks")
+        }
+        let clickLocation = surface.convert(textPoint, to: nil)
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: clickLocation, modifierFlags: [], timestamp: 0,
+                                            windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
+              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: clickLocation, modifierFlags: [], timestamp: 0.01,
+                                          windowNumber: panel.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0) else {
+            throw localSpeechError("Cannot prepare history copy click")
+        }
+        NSApp.sendEvent(down)
+        guard copyHapticCount == 1, copiedText == nil,
+              !cell.showsCopyConfirmation, copyCompletions == 0 else {
+            throw localSpeechError("History copy haptic did not fire on press before release")
+        }
+        NSApp.postEvent(up, atStart: true)
+        let copyDeadline = Date(timeIntervalSinceNow: 0.1)
+        while let event = NSApp.nextEvent(matching: .any, until: copyDeadline, inMode: .default, dequeue: true) {
+            NSApp.sendEvent(event)
+            if Date() >= copyDeadline { break }
+        }
+        guard deletedIndex == 73, copiedText == owner.history[73].text,
+              copyHapticCount == 2,
+              cell.showsCopyConfirmation, panel.isVisible, copyCompletions == 0,
+              archive.tableView.selectedRow == -1 else {
+            throw localSpeechError("History text click did not copy with visible confirmation before closing")
+        }
+        print("SPOTLIGHT_COPY haptic_on_press=true haptic_on_release=true confirmation_visible=true window=\(panel.windowNumber)")
+        fflush(stdout)
+        try await Task.sleep(for: .milliseconds(350))
+        guard copyCompletions == 1 else { throw localSpeechError("History copy did not request closing after confirmation") }
+        _ = archive.control(archive.searchField, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        guard copyHapticCount == 3 else { throw localSpeechError("Keyboard history copy did not produce one haptic") }
+        owner.closeHistoryOverlay()
+        owner.toggleHistoryOverlay()
+        owner.stopHistoryOverlayDismissMonitoring()
+        try await Task.sleep(for: .milliseconds(650))
+        guard copyCompletions == 1, owner.historyOverlayPresented, panel.isVisible else {
+            throw localSpeechError("A stale copy confirmation closed reopened history")
+        }
+        archive.onClose = nil
+        archive.searchField.stringValue = "нет такой записи"
+        archive.searchChanged(archive.searchField)
+        try verifyRows(0)
+        archive.searchField.stringValue = ""
+        archive.searchChanged(archive.searchField)
+        try verifyRows(96)
+        for index in 0..<3 {
+            owner.closeHistoryOverlay()
+            try await Task.sleep(for: .milliseconds(180))
+            owner.history.insert(TranscriptHistoryEntry(text: "Новая запись \(index)", transcriptionDurationSeconds: 0.1), at: 0)
+            owner.toggleHistoryOverlay()
+            owner.stopHistoryOverlayDismissMonitoring()
+            try await Task.sleep(for: .milliseconds(450))
+            guard owner.historyArchiveView === archive, panel.isVisible, panel.alphaValue > 0.99 else {
+                throw localSpeechError("Fresh history could not reopen through the hotkey handler")
+            }
+            try verifyRows(97+index)
+            guard (archive.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? HistoryArchiveCell)?.titleLabel.stringValue == "Новая запись \(index)" else {
+                throw localSpeechError("Reopened history did not render the new transcript")
+            }
+        }
+        for index in 0..<12 {
+            owner.toggleHistoryOverlay()
+            owner.stopHistoryOverlayDismissMonitoring()
+            guard owner.historyOverlayPresented == (index % 2 == 1) else {
+                throw localSpeechError("A rapid history toggle was ignored")
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(240))
+        guard owner.historyOverlayPresented, panel.isVisible,
+              panel.contentView?.layer?.opacity == 1 else {
+            throw localSpeechError("A stale close animation hid reopened history")
+        }
+        guard archive.scrollView.scrollerStyle == .overlay,
+              archive.scrollView.autohidesScrollers,
+              let scroller = archive.scrollView.verticalScroller,
+              scroller.knobProportion < 1 else {
+            throw localSpeechError("History scroll indicator does not use native auto-hiding overlay behavior")
+        }
+        guard let hoverEvent = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: panel.windowNumber,
+                                                  context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else {
+            throw localSpeechError("Could not prepare a toolbar tracking event")
+        }
+        guard let hoveredRow = archive.tableView.rowView(atRow: 0, makeIfNecessary: true) as? HistoryArchiveRowView else {
+            throw localSpeechError("History hover row is unavailable")
+        }
+        hoveredRow.mouseEntered(with: hoverEvent)
+        guard hoveredRow.isHovered else { throw localSpeechError("History row did not highlight on hover") }
+        hoveredRow.mouseExited(with: hoverEvent)
+        guard !hoveredRow.isHovered else { throw localSpeechError("History row highlight remained after hover") }
+        let copyHapticsBeforeBrowsing = copyHapticCount
+        let clip = archive.scrollView.contentView
+        clip.scroll(to: .zero)
+        hoveredRow.mouseEntered(with: hoverEvent)
+        hoveredRow.mouseEntered(with: hoverEvent)
+        guard let nextRow = archive.tableView.rowView(atRow: 1, makeIfNecessary: true) as? HistoryArchiveRowView else {
+            throw localSpeechError("Next history row is unavailable for browsing")
+        }
+        nextRow.mouseEntered(with: hoverEvent)
+        hoveredRow.mouseExited(with: hoverEvent)
+        nextRow.mouseExited(with: hoverEvent)
+        clip.scroll(to: NSPoint(x: 0, y: archive.tableView.rowHeight))
+        clip.scroll(to: NSPoint(x: 0, y: archive.tableView.rowHeight+5))
+        clip.scroll(to: NSPoint(x: 0, y: archive.tableView.rowHeight*2))
+        clip.scroll(to: .zero)
+        guard copyHapticCount == copyHapticsBeforeBrowsing else {
+            throw localSpeechError("Browsing history produced copy haptics")
+        }
+        archive.onCopyHaptic = nativeCopyHaptic
+        for case let button as HistoryToolbarActionButton in archive.actionButtons {
+            button.mouseEntered(with: hoverEvent)
+            try await Task.sleep(for: .milliseconds(190))
+            guard button.isHovered, button.hoverDescriptionVisible, NSApp.keyWindow === panel else {
+                throw localSpeechError("History toolbar did not show its hover description without stealing focus")
+            }
+            button.mouseExited(with: hoverEvent)
+            guard !button.isHovered, !button.hoverDescriptionVisible else {
+                throw localSpeechError("History toolbar hover remained active after exit")
+            }
+        }
+        if recording {
+            let previousMode = owner.recordingHUDView?.mode
+            owner.transcribeAudioFilesFromHistoryOverlayClicked(owner)
+            try await Task.sleep(for: .milliseconds(100))
+            guard owner.isRecording, owner.audio.isRunning, owner.historyOverlayPresented,
+                  owner.recordingHUDView?.mode == previousMode, owner.errorFlashWorkItem == nil,
+                  (archive.actionButtons.first as? HistoryToolbarActionButton)?.hoverDescriptionVisible == true else {
+                throw localSpeechError("Import during recording disturbed capture or failed to explain its availability")
+            }
+            let snapshot = owner.audio.latestRecordingLevelSnapshot(forNotch: true)
+            guard owner.audio.isRunning, snapshot.sequence > sequence else {
+                throw localSpeechError("Native history interrupted microphone capture")
+            }
+            print("SPOTLIGHT_RECORDING capture_continued=true meter_frames=\(snapshot.sequence-sequence)")
+        }
+        owner.closeHistoryOverlay()
+        try await Task.sleep(for: .milliseconds(180))
+        owner.showStatisticsOverlay()
+        try await Task.sleep(for: .milliseconds(250))
+        guard owner.statisticsOverlayWindow?.contentView is SpotlightPanelSurface else {
+            throw localSpeechError("Statistics lost its glass panel")
+        }
+        owner.closeStatisticsOverlay()
+        print("SPOTLIGHT_PANEL fresh_archive_reload=true nonzero_cell_width=true filtered_actions=true hotkey_reopen=true permanent_divider=true toolbar_buttons=3 native_window_animation=true rapid_toggle=true autohiding_scroller=true hover_descriptions=true divider_clip_edge=true row_hover=true contextual_delete=true queued_toolbar_clicks=true click_copy_feedback=true copy_reopen_safe=true symmetric_text_insets=true hover_haptics=false scroll_haptics=false copy_haptic=true")
+    }
+
     #if DEBUG
     static func testNotchHUDLifecycle() async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -13439,6 +14222,22 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                           userInfo: [NSLocalizedDescriptionKey: "A screen with a camera cutout is required"])
         }
         try NotchGlowHostView.testStartupVoice(geometry: geometry)
+        try NotchGlowHostView.testIndependentCoreMotion()
+        for hasCutout in [true, false] {
+            var sampleGeometry = NotchHUDGeometry.topEdge(screenFrame: NSRect(x: 0, y: 0, width: 1920, height: 1080))
+            sampleGeometry.hasCameraCutout = hasCutout
+            let sampleView = NotchGlowHostView()
+            sampleView.frame = NSRect(origin: .zero, size: sampleGeometry.frame.size)
+            for mode in [RecordingHUDMode.recording, .transcribing] {
+                sampleView.preview(geometry: sampleGeometry, mode: mode, level: 0, time: 1)
+                guard let alpha = sampleView.snapshot(scale: 1, transparentBackground: true)?
+                    .colorAt(x: Int(sampleGeometry.frame.width / 2), y: 8)?.alphaComponent,
+                      hasCutout ? alpha < 0.01 : alpha > 0.25 else {
+                    throw localSpeechError("Top waves must fill the center only when the display has no camera cutout")
+                }
+            }
+        }
+        print("NOTCH_CAMERA_MASK physical_cutout=transparent no_cutout=filled recording_and_processing=true")
         let owner = ParakeyApp()
         owner.muteAfterRecordingStartSound(duration: 1.22)
         guard let delayedMute = owner.recordingSoundMuteWorkItem,
@@ -13642,6 +14441,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for cancelAfter in [pendingAudioDeadline, 0.025] {
             let gate = DispatchSemaphore(value: 0)
             defer { gate.signal() }
+            let startupID = UUID()
+            owner.recordingAudioStartupID = startupID
+            owner.isRecording = true
             owner.audio.recordingEngineStartForTesting = {
                 guard gate.wait(timeout: .now() + 3) == .success else {
                     throw localSpeechError("Audio startup fixture timed out")
@@ -13663,16 +14465,26 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 print(String(format: "NOTCH_PARALLEL entrance=%.1fms audio=still_pending elapsed=%.1fms",
                              complete * 1000, (ProcessInfo.processInfo.systemUptime - requestedAt) * 1000))
             }
-            _ = owner.audio.endRecording()
+            _ = owner.endRecordingAndReleaseInput()
+            owner.isRecording = false
+            owner.isBusy = true
             owner.hideRecordingHUD()
             gate.signal()
-            for await result in completion.stream { try result.get() }
+            for await result in completion.stream {
+                try result.get()
+                owner.recordingAudioStartupCompleted(result, startupID: startupID,
+                                                      recoveryJournal: nil,
+                                                      audioRequestedAt: requestedAt,
+                                                      audioCompletedAt: ProcessInfo.processInfo.systemUptime)
+            }
+            try owner.audio.verifyCaptureGraphReleased()
+            owner.isBusy = false
             try await Task.sleep(nanoseconds: 700_000_000)
             guard !owner.audio.isRunning, owner.recordingHUDPanel?.isVisible == false,
                   owner.recordingHUDView?.notchGlowIsActive == false else {
                 throw localSpeechError("Completed audio startup revived a cancelled recording")
             }
-            print("NOTCH_PARALLEL cancelled_at=\(cancelAfter)s recording_and_hud_remain_stopped=true")
+            print("NOTCH_PARALLEL cancelled_at=\(cancelAfter)s recording_and_hud_remain_stopped=true microphone_released_during_processing=true")
         }
         let failed = AsyncStream<Result<Void, Error>>.makeStream()
         owner.audio.recordingEngineStartForTesting = { throw localSpeechError("Fixture audio startup failure") }
@@ -13699,7 +14511,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.contentView?.displayIfNeeded()
         panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        if selectedRecordingHUDNotchGeometry() != nil {
+        if recordingWaveGeometry() != nil {
             recordingHUDView?.revealProgress = 1
             recordingHUDView?.advanceNotchGlow(deltaTime: 1.0 / 120)
             startRecordingHUDMotion()
@@ -13711,7 +14523,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func recordingHUDFrame(size: NSSize) -> NSRect {
-        if let geometry = selectedRecordingHUDNotchGeometry() { return geometry.frame }
+        if let geometry = recordingWaveGeometry() { return geometry.frame }
         if let targetFrame = recordingHUDInsertionTargetVisualFrame ?? recordingHUDInsertionTargetFrame {
             return recordingHUDFrameAboveTarget(targetFrame, size: size)
         }
@@ -13796,7 +14608,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func insertionTargetQueryContext() -> InsertionTargetQueryContext? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
         let screens = NSScreen.screens.map {
             InsertionTargetScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame)
         }
@@ -13824,6 +14637,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func requestRecordingHUDTarget(context: InsertionTargetQueryContext? = nil,
                                            isInitial: Bool = false) {
+        #if APP_STORE
+        recordingHUDWaitingForInitialTarget = false
+        return
+        #else
         guard isRecording, !recordingHUDTargetQueryInFlight else { return }
         guard let context = context ?? insertionTargetQueryContext() else {
             if isInitial {
@@ -13847,6 +14664,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.recordingHUDTargetQueryInFlight = false
             self.handleRecordingHUDTargetResult(result, isInitial: isInitial)
         }
+        #endif
     }
 
     private func handleRecordingHUDTargetResult(_ result: FocusedInsertionTargetQueryResult,
@@ -13886,7 +14704,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 log("text insertion target unavailable at recording start, frontmost: \(result.applicationName) (\(result.bundleIdentifier)); \(result.diagnostic)")
             }
             if settings.showRecordingWaveform {
-                if selectedRecordingHUDNotchGeometry() != nil, recordingHUDPanel?.isVisible == true {
+                if recordingWaveGeometry() != nil, recordingHUDPanel?.isVisible == true {
                     updateRecordingHUD(mode: .recording, level: recordingVisualLevel)
                 } else {
                     showRecordingHUD(mode: .recording, level: recordingVisualLevel)
@@ -14030,7 +14848,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func animateRecordingHUDRetargetIfNeeded(from previousTargetFrame: NSRect?,
                                                      to newTargetFrame: NSRect) {
-        guard selectedRecordingHUDNotchGeometry() == nil else { return }
+        guard recordingWaveGeometry() == nil else { return }
         guard isRecording else { return }
         guard let panel = recordingHUDPanel,
               panel.isVisible,
@@ -14106,44 +14924,29 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return NSRect(x: x, y: y, width: frame.width, height: frame.height)
     }
 
-    private func insertDictationAtCompletion(_ text: String) async -> (inserted: Bool, startedAt: TimeInterval, completedAt: TimeInterval) {
-        let token = recordingHUDTargetSessionToken
-        let destinationPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if let startedAt = recordingHUDTranscribingStartedAt {
-            let remaining = RECORDING_HUD_TRANSCRIBING_MIN_VISIBLE_SECONDS - (ProcessInfo.processInfo.systemUptime-startedAt)
-            if remaining > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(remaining*1_000_000_000))
-            }
+    // Never hold the text behind the processing animation or the audio device.
+    // Sound and closing animation only acknowledge a successful dispatch.
+    private func insertDictationAtCompletion(_ text: String, destinationPID: pid_t?, session: Int,
+                                              insert: @MainActor (String) -> Bool = { TextInserter.insert($0) })
+        -> (inserted: Bool, startedAt: TimeInterval, completedAt: TimeInterval) {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        guard !isTerminating, !isRecording, !Task.isCancelled,
+              recordingHUDTargetSessionToken == session, let destinationPID,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == destinationPID else {
+            log("dictation completion: destination or recording changed, skipping insertion")
+            return (false, startedAt, startedAt)
         }
-        return await withCheckedContinuation { continuation in
-            let complete: @MainActor @Sendable () -> Void = { [weak self] in
-                let startedAt = ProcessInfo.processInfo.systemUptime
-                guard let self, !self.isTerminating, !self.isRecording,
-                      self.recordingHUDTargetSessionToken == token,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == destinationPID else {
-                    Sounds.cancelDone()
-                    continuation.resume(returning: (false, startedAt, startedAt))
-                    return
-                }
-                let inserted = TextInserter.insert(text)
-                let completedAt = ProcessInfo.processInfo.systemUptime
-                if inserted {
-                    self.recordingHUDTranscribingStartedAt = nil
-                    self.hideRecordingHUD()
-                } else {
-                    Sounds.cancelDone()
-                }
-                log(String(format: "dictation completion: insert_dispatch=%.1f ms sound=%@ closing=%@",
-                           (completedAt-startedAt)*1000, self.settings.playFeedbackSounds ? "scheduled" : "off",
-                           inserted ? "started" : "failed"))
-                continuation.resume(returning: (inserted, startedAt, completedAt))
-            }
-            if settings.playFeedbackSounds {
-                Sounds.playDone(alongside: complete)
-            } else {
-                complete()
-            }
+        let inserted = insert(text)
+        let completedAt = ProcessInfo.processInfo.systemUptime
+        if inserted {
+            recordingHUDTranscribingStartedAt = nil
+            hideRecordingHUD()
+            if settings.playFeedbackSounds { Sounds.playDone() }
         }
+        log(String(format: "dictation completion: insert_dispatch=%.1f ms sound=%@ closing=%@",
+                   (completedAt-startedAt)*1000, inserted && settings.playFeedbackSounds ? "started" : "off",
+                   inserted ? "started" : "failed"))
+        return (inserted, startedAt, completedAt)
     }
 
     static func diagnoseUnifiedCompletion() async throws {
@@ -14174,8 +14977,13 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             throw localSpeechError("Diagnostic text field did not receive focus")
         }
         owner.showTranscribingHUD()
-        let result = await owner.insertDictationAtCompletion("SuperDictate sync check")
+        let requestedAt = ProcessInfo.processInfo.systemUptime
+        let result = owner.insertDictationAtCompletion("SuperDictate sync check",
+            destinationPID: getpid(), session: owner.recordingHUDTargetSessionToken)
         guard result.inserted else { throw localSpeechError("Diagnostic insertion was rejected") }
+        guard result.completedAt - requestedAt < 0.1 else {
+            throw localSpeechError("Insertion waited for visual or audio feedback")
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.4
         while field.string != "SuperDictate sync check", ProcessInfo.processInfo.systemUptime < deadline {
             try await Task.sleep(nanoseconds: 5_000_000)
@@ -14340,7 +15148,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func handlePress(hotkeyDetectedAt: TimeInterval? = nil) {
-        guard isReady, !isRecording, recordingAudioStartupID == nil, !isBusy, !isTerminating else {
+        guard isReady, !settings.dictationPaused, !isRecording, recordingAudioStartupID == nil, !isBusy, !isTerminating else {
             // Audible cue when the previous transcription is still in
             // flight — without it the press vanishes silently and the
             // user thinks the hotkey broke. Only fires for the busy
@@ -14357,7 +15165,6 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let pressReceivedAt = ProcessInfo.processInfo.systemUptime
         let initialInsertionContext = insertionTargetQueryContext()
-        cancelAudioIdleStop()
         let recoveryJournal: PendingDictationJournal
         do {
             recoveryJournal = try PendingDictationRecovery.createJournal()
@@ -14423,13 +15230,13 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !isTerminating else { return }
         guard isRecording else {
             if !runDeferredAudioRouteRefreshIfNeeded() {
-                scheduleAudioIdleStop(reason: "recording stopped during audio startup")
+                closeIdleAudioInputIfNeeded(reason: "recording stopped during audio startup")
             }
             return
         }
         switch result {
         case .success:
-            break
+            prepareRecordingWindows()
         case .failure(let error):
             isRecording = false
             cancelMaxDurationAutoRelease()
@@ -14448,10 +15255,49 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func prepareRecordingWindows() {
+        guard settings.recognizeWhileRecording, activeSpeechModelProfile.isParakeet else { return }
+        let reuse = BatchWindowReuseContext(maximumEntries: DictationWindows.capacity)
+        recordingReuse = reuse
+        let language = settings.dictationLanguage.fluidLanguage
+        // FluidAudio needs >15 seconds for multi-window decoding.
+        windowPreparation = Task { @MainActor [audio, asr] in
+            var threshold = DictationWindows.firstSeconds * Int(SAMPLE_RATE)
+            do {
+                try await Task.sleep(for: .seconds(DictationWindows.firstSeconds))
+                while !Task.isCancelled {
+                    guard let snapshot = audio.recognitionSnapshot(minimumSamples: threshold) else {
+                        try await Task.sleep(for: .milliseconds(300))
+                        continue
+                    }
+                    let before = await reuse.statistics()
+                    guard await asr.prepareWindows(snapshot, language: language, reuse: reuse),
+                          !Task.isCancelled else { return }
+                    guard DictationWindows.canExtend(from: before, to: await reuse.statistics()) else { return }
+                    threshold = snapshot.sampleCount + DictationWindows.stepSeconds * Int(SAMPLE_RATE)
+                    try await Task.sleep(for: .seconds(DictationWindows.stepSeconds - 1))
+                }
+            } catch { /* Recording stopped during a sleep. */ }
+        }
+    }
+
+    private func endRecordingAndReleaseInput() -> CapturedRecording {
+        let captured = audio.endRecording()
+        releaseRecordingInput()
+        return captured
+    }
+
+    private func releaseRecordingInput() {
+        if recordingAudioStartupID == nil {
+            stopAudioEngineImmediately()
+        }
+    }
+
     private func handleRelease(shortcut: DictationReleaseShortcut = .standard,
                                hotkeyDetectedAt: TimeInterval? = nil) {
         guard isRecording, !isTerminating else { return }
         let releaseReceivedAt = ProcessInfo.processInfo.systemUptime
+        let destinationPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let hotkeyDispatchSeconds = hotkeyDetectedAt.map { max(0, releaseReceivedAt - $0) }
         let settingsRefreshStartedAt = ProcessInfo.processInfo.systemUptime
         settings.refreshFromDisk()
@@ -14470,18 +15316,21 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
+        let reuse = recordingReuse
         isRecording = false
         stopRecordingLevelMeter(hideHUD: false)
         cancelMaxDurationAutoRelease()
         unmuteIfWeMuted()
 
         let audioFinalizeStartedAt = ProcessInfo.processInfo.systemUptime
+        // Detach the samples first. The tap ignores new buffers from this point.
         let captured = audio.endRecording()
         let audioFinalizedAt = ProcessInfo.processInfo.systemUptime
         let samples = captured.samples
         let dur: Double
         switch recordingReleaseAction(capturedSampleCount: samples.count) {
         case .discardTooShort(let duration):
+            releaseRecordingInput()
             dur = duration
             log("release: clip too short (\(String(format: "%.2f", dur)) s), discarding")
             PendingDictationRecovery.remove(captured.recoveryURL)
@@ -14489,7 +15338,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             setMenuBarState(.idle)
             rebuildMenu()
             if !runDeferredAudioRouteRefreshIfNeeded() {
-                scheduleAudioIdleStop(reason: "short clip")
+                closeIdleAudioInputIfNeeded(reason: "short clip")
             }
             return
         case .transcribe(let duration):
@@ -14506,7 +15355,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let transcription = try await transcriptionWorker.transcribe(
                 samples: samples,
                 language: language,
-                requestedAt: asrRequestedAt
+                requestedAt: asrRequestedAt, reuse: reuse
             )
             return CompletedTranscriptionWorkerResult(
                 transcription: transcription,
@@ -14514,9 +15363,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             )
         }
 
+        // Stop on the same serialized capture path as before, while the
+        // independent decoder already has the immutable recording.
+        let audioStopStartedAt = ProcessInfo.processInfo.systemUptime
+        releaseRecordingInput()
         let transcribingUIStartedAt = ProcessInfo.processInfo.systemUptime
         setMenuBarState(.busy)
         showTranscribingHUD()
+        let insertionSession = recordingHUDTargetSessionToken
         rebuildMenu()
         let transcribingUICompletedAt = ProcessInfo.processInfo.systemUptime
         log("release: \(String(format: "%.2f", dur)) s captured, transcribing")
@@ -14599,12 +15453,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             return
                         }
 
+                        let text = pastedText(from: finalText, suffix: settings.pasteSuffix)
                         let insertionObserver = shouldPressEnterAfterInsertion
-                            ? FocusedTextChangeObserver.capture()
+                            ? FocusedTextChangeObserver.capture(for: destinationPID)
                             : nil
-                        let insertion = await insertDictationAtCompletion(
-                            pastedText(from: finalText, suffix: settings.pasteSuffix)
-                        )
+                        let insertion = insertDictationAtCompletion(text, destinationPID: destinationPID,
+                                                                    session: insertionSession)
                         let inserted = insertion.inserted
                         completionHUDStarted = inserted
                         let insertionStartedAt = insertion.startedAt
@@ -14612,26 +15466,27 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         var enterDelaySeconds: Double?
                         if inserted {
                             if shouldPressEnterAfterInsertion {
-                                let enterDelayStartedAt = ProcessInfo.processInfo.systemUptime
-                                let fieldChanged = await insertionObserver?.waitForChange(timeout: 2)
-                                if fieldChanged == false {
-                                    log("return skipped: target field content did not change")
-                                    dictationFailed = true
-                                } else {
-                                    let delayMilliseconds = insertionObserver == nil
-                                        ? max(settings.enterDelayMilliseconds, 300)
-                                        : settings.enterDelayMilliseconds
-                                    let enterDelayNanoseconds = UInt64(delayMilliseconds) * 1_000_000
-                                    if enterDelayNanoseconds > 0 {
-                                        try? await Task.sleep(nanoseconds: enterDelayNanoseconds)
-                                    }
-                                    if KeyboardShortcutPoster.postReturn() {
-                                        log("return posted after target field changed")
-                                    } else {
-                                        log("return event creation failed")
-                                    }
+                                let observation = await insertionObserver?.waitForInsertion(
+                                    text, dispatchedAt: insertionCompletedAt
+                                ) ?? .unavailable
+                                let delay = DictationReturn.remaining(
+                                    configuredMS: settings.enterDelayMilliseconds,
+                                    elapsed: ProcessInfo.processInfo.systemUptime - insertionCompletedAt,
+                                    verified: observation == .verified
+                                )
+                                if observation != .failed, delay > 0 {
+                                    try? await Task.sleep(for: .seconds(delay))
                                 }
-                                enterDelaySeconds = ProcessInfo.processInfo.systemUptime - enterDelayStartedAt
+                                if observation != .failed, !isTerminating, !isRecording, !Task.isCancelled,
+                                   insertionObserver?.stillFocused != false,
+                                   NSWorkspace.shared.frontmostApplication?.processIdentifier == destinationPID,
+                                   KeyboardShortcutPoster.postReturn() {
+                                    log("return posted: confirmation=\(observation.rawValue)")
+                                } else {
+                                    log("return skipped: confirmation=\(observation.rawValue) or target changed")
+                                    dictationFailed = true
+                                }
+                                enterDelaySeconds = ProcessInfo.processInfo.systemUptime - insertionCompletedAt
                             }
                         } else {
                             log("text insertion failed")
@@ -14648,6 +15503,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             audioDetachSeconds: captured.detachSeconds,
                             journalFlushSeconds: captured.journalFlushSeconds,
                             audioFlattenSeconds: captured.flattenSeconds,
+                            audioStopSeconds: transcribingUIStartedAt - audioStopStartedAt,
                             transcribingUISeconds: transcribingUICompletedAt - transcribingUIStartedAt,
                             taskQueueSeconds: taskStartedAt - taskEnqueuedAt,
                             releaseToASRSeconds: asrRequestedAt - releaseReceivedAt,
@@ -14681,7 +15537,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let didRestartAudio = runDeferredAudioRouteRefreshIfNeeded()
             recoverRuntimeAfterWakeIfNeeded(reason: "transcription finished after wake")
             if !didRestartAudio {
-                scheduleAudioIdleStop(reason: "recording finished")
+                closeIdleAudioInputIfNeeded(reason: "recording finished")
             }
         }
     }
@@ -14696,8 +15552,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         cancelMaxDurationAutoRelease()
-        let captured = audio.endRecording()
+        let captured = endRecordingAndReleaseInput()
         let duration = Double(captured.samples.count) / SAMPLE_RATE
+        let reuse = recordingReuse
         isRecording = false
         stopRecordingLevelMeter(hideHUD: false)
         hotkey.resetToggleState()
@@ -14726,7 +15583,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let transcription = try await asr.transcribe(
                     samples: captured.samples,
                     language: settings.dictationLanguage.fluidLanguage,
-                    requestedAt: requestedAt
+                    requestedAt: requestedAt, reuse: reuse
                 )
                 let completedAt = ProcessInfo.processInfo.systemUptime
                 let timing = transcription.timing(totalSeconds: completedAt - requestedAt)
@@ -14770,7 +15627,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 : false
             recoverRuntimeAfterWakeIfNeeded(reason: "dictation recovery finished after wake")
             if !didRestartAudio {
-                scheduleAudioIdleStop(reason: reason)
+                closeIdleAudioInputIfNeeded(reason: reason)
             }
         }
     }
@@ -14981,6 +15838,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // exists, so a main-thread AppleScript round-trip cannot stall
     // keystrokes here.
     private func recoverStaleSystemAudioMuteIfNeeded() {
+        guard AppDistribution.allowsSystemAudioMute else { return }
         let marker = systemAudioMuteMarkerURL()
         guard FileManager.default.fileExists(atPath: marker.path) else { return }
 
@@ -15025,6 +15883,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func importDictationUsageFromLogIfNeeded() {
         guard !settings.didImportDictationUsageLog else { return }
         defer { settings.didImportDictationUsageLog = true }
+        guard settings.usageStatisticsEnabled else { return }
         guard settings.dailyDictationUsage.isEmpty else { return }
 
         let url = Logger.shared.fileURL
@@ -15046,6 +15905,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                       audioSeconds: Double,
                                       asrSeconds: Double,
                                       at date: Date = Date()) {
+        guard settings.usageStatisticsEnabled else { return }
         settings.dailyDictationUsage = addingDictationUsageSample(
             to: settings.dailyDictationUsage,
             at: date,
@@ -15054,6 +15914,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             asrSeconds: asrSeconds,
             calendar: .current
         )
+        if statisticsOverlayPresented { statisticsView?.update(settings.dailyDictationUsage) }
     }
 
     private func addToHistory(_ text: String,
@@ -15106,19 +15967,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !history.isEmpty else { return }
         let count = history.count
         history.removeAll()
-        historyOverlayPage = 0
         settings.recentTranscriptEntries = []
         log("history cleared (\(count) entries)")
         rebuildMenu()
     }
 
     private func toggleHistoryOverlay() {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard historyHotkeyGate.accept(at: now,
-                                       minimumInterval: HISTORY_HOTKEY_DEBOUNCE_SECONDS) else {
-            log("history overlay ignored duplicate hotkey trigger")
-            return
-        }
         if statisticsOverlayPresented {
             closeStatisticsOverlay()
             log("statistics overlay closed from hotkey")
@@ -15129,33 +15983,144 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             log("history overlay closed from hotkey")
             return
         }
-        historyOverlayPage = 0
         showHistoryOverlay()
     }
 
     private func showHistoryOverlay() {
-        guard !historyOverlayPresented else {
-            let panel = historyOverlayWindow ?? makeHistoryOverlayWindow()
-            historyOverlayWindow = panel
-            panel.contentView = makeHistoryOverlayContent()
-            panel.setFrame(historyOverlayFrame(), display: true)
-            panel.alphaValue = 1
-            panel.makeKeyAndOrderFront(nil)
-            return
-        }
-
+        if firstRunActive { startFirstRunRefresh() }
         let panel = historyOverlayWindow ?? makeHistoryOverlayWindow()
         historyOverlayWindow = panel
-        panel.contentView = makeHistoryOverlayContent()
-        let finalFrame = historyOverlayFrame()
+        panel.level = firstRunActive ? .normal : .floating
+        panel.title = firstRunActive
+            ? localizedText("Настройка диктовки", "Set up dictation", language: settings.interfaceLanguage)
+            : localizedText("История", "History", language: settings.interfaceLanguage)
+        let presented = historyOverlayPresented && panel.isVisible
+        let frame = presented ? panel.frame : historyOverlayFrame()
+        if firstRunActive, firstRunView != nil {
+            refreshFirstRun()
+        } else if audioFileTranscriptionState == nil, let archive = historyArchiveView,
+           panel.contentView?.frame.height == frame.height {
+            archive.update(entries: history.map(\.text), resetSearch: !presented)
+        } else {
+            let surface = panel.contentView as? SpotlightPanelSurface
+            panel.contentView = makeHistoryOverlayContent(surface: surface?.frame.size == frame.size ? surface : nil)
+        }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        if presented {
+            panel.setFrame(frame, display: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.alphaValue = 1
+            return
+        }
+        panel.contentMinSize = frame.size
+        panel.contentMaxSize = frame.size
         historyOverlayAnimationToken += 1
         historyOverlayPresented = true
-        panel.alphaValue = 1
-        panel.setFrame(finalFrame, display: false)
         NSApp.activate(ignoringOtherApps: true)
+        panel.setFrame(frame, display: false)
+        panel.alphaValue = 1
         panel.makeKeyAndOrderFront(nil)
+        if let firstRunView, firstRunView.presentation?.step == .trial {
+            panel.makeFirstResponder(firstRunView.trialField)
+        } else if let search = historyArchiveView?.searchField { panel.makeFirstResponder(search) }
         startHistoryOverlayDismissMonitoring()
-        log("history overlay shown (page \(historyOverlayPage + 1)/\(historyOverlayPageCount), \(history.count) archived)")
+        log("history overlay shown (native table, \(history.count) entries)")
+    }
+
+    private func startFirstRunRefresh() {
+        guard firstRunActive, firstRunRefreshTimer == nil else { return }
+        firstRunRefreshTimer = Timer.scheduledTimer(timeInterval: 0.3, target: self,
+            selector: #selector(firstRunTimerFired(_:)), userInfo: nil, repeats: true)
+        firstRunRefreshTimer?.tolerance = 0.05
+        refreshFirstRun()
+    }
+
+    @objc private func firstRunTimerFired(_ timer: Timer) {
+        guard timer === firstRunRefreshTimer, !isTerminating else { return }
+        refreshFirstRun()
+    }
+
+    private func refreshFirstRun() {
+        guard firstRunActive else { return }
+        let missing = firstRunMissingPermissionsOverride ?? missingPermissions()
+        if missing.isEmpty, settings.firstRunModelRequested, !firstRunStartupTriggered {
+            firstRunStartupTriggered = true
+            settings.dictationPaused = false
+            startStartup(reason: "resume initial setup")
+        }
+        var state = FirstRunPresentation()
+        state.language = settings.interfaceLanguage
+        state.modelName = settings.speechModelProfile.shortName
+        state.recording = isRecording
+        state.transcribing = isBusy
+        state.keys = hotkeyKeycapLabels(settings.configuredHotkey)
+        state.shortcutName = localizedHotkeyName(settings.configuredHotkey, language: state.language)
+        func text(_ russian: String, _ english: String) -> String {
+            localizedText(russian, english, language: state.language)
+        }
+        if let permission = missing.first {
+            state.permission = permission
+            state.permissionRequested = (permClickCount[permission] ?? 0) > 0
+        } else if !isReady {
+            state.step = .model
+            state.preparing = startupTask != nil || isRestartingAudioInput || isSwitchingSpeechModel
+                || isResettingSpeechModelCache
+            state.failure = startupFailure?.detail ?? ""
+            state.progress = speechModelStartupProgressFraction
+            if state.preparing {
+                switch speechModelDownloadPhase {
+                case "checking": state.progressDetail = text("Проверяем файлы модели…", "Checking model files…")
+                case "listing": state.progressDetail = text("Готовим скачивание…", "Preparing the download…")
+                case "downloading":
+                    if let metrics = speechModelDownloadMetrics, metrics.totalBytes > 0 {
+                        let downloaded = ByteCountFormatter.string(fromByteCount: metrics.downloadedBytes, countStyle: .file)
+                        let total = ByteCountFormatter.string(fromByteCount: metrics.totalBytes, countStyle: .file)
+                        state.progressDetail = text("Скачано \(downloaded) из \(total)", "Downloaded \(downloaded) of \(total)")
+                    } else {
+                        state.progressDetail = text("Скачиваем модель…", "Downloading the model…")
+                    }
+                case "preparing": state.progressDetail = text("Подготавливаем модель для вашего Mac…", "Preparing the model for your Mac…")
+                case "audio": state.progressDetail = text("Проверяем микрофон…", "Checking the microphone…")
+                case "finishing": state.progressDetail = text("Завершаем подготовку…", "Finishing setup…")
+                case "recovering": state.progressDetail = text("Восстанавливаем прерванную диктовку…", "Recovering interrupted dictation…")
+                default: state.progressDetail = text("Подготавливаем распознавание…", "Preparing speech recognition…")
+                }
+            }
+        } else {
+            state.step = .trial
+            state.instruction = settings.triggerMode == .hold
+                ? text("Удерживайте клавишу во время речи. Отпустите, чтобы получить текст.",
+                       "Hold the shortcut while speaking. Release it to get your text.")
+                : text("Нажмите клавишу, скажите фразу и нажмите её ещё раз для завершения.",
+                       "Press the shortcut, say a phrase, then press it again to finish.")
+        }
+        let previousStep = firstRunView?.presentation?.step
+        firstRunView?.update(state)
+        if state.step == .trial, previousStep != .trial, historyOverlayWindow?.isKeyWindow == true,
+           let field = firstRunView?.trialField {
+            historyOverlayWindow?.makeFirstResponder(field)
+        }
+    }
+
+    private func continueFirstRun() {
+        guard firstRunActive, !isRecording, !isBusy else { return }
+        if let permission = (firstRunMissingPermissionsOverride ?? missingPermissions()).first {
+            requestPermissionFromMenu(permission)
+        } else if isReady {
+            settings.firstRunCompleted = true
+            firstRunActive = false
+            firstRunRefreshTimer?.invalidate()
+            firstRunRefreshTimer = nil
+            firstRunView = nil
+            showHistoryOverlay()
+            if let search = historyArchiveView?.searchField { historyOverlayWindow?.makeFirstResponder(search) }
+        } else if startupTask == nil, !isRestartingAudioInput, !isSwitchingSpeechModel, !isResettingSpeechModelCache {
+            settings.firstRunModelRequested = true
+            settings.dictationPaused = false
+            firstRunStartupTriggered = true
+            startStartup(reason: "initial model preparation")
+        }
+        refreshFirstRun()
     }
 
     private func makeHistoryOverlayWindow() -> HistoryOverlayPanel {
@@ -15163,12 +16128,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                         styleMask: [.borderless, .fullSizeContentView],
                                         backing: .buffered,
                                         defer: false)
+        panel.title = "История — SuperDictate"
         panel.isMovable = false
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = false
+        panel.hasShadow = true
+        panel.animationBehavior = .utilityWindow
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.delegate = self
@@ -15177,159 +16144,93 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func historyOverlayFrame() -> NSRect {
-        let screen = screenForRecordingHUD()
-        let visible = screen.visibleFrame
-        let width: CGFloat = min(620, visible.width - 48)
-        if audioFileTranscriptionState != nil {
-            let height: CGFloat = 164
-            return NSRect(x: visible.midX - (width / 2),
-                          y: visible.midY - (height / 2),
-                          width: width,
-                          height: height)
-        }
-        let displayedHistory = historyOverlayPageEntries
-        let rowHeight: CGFloat = displayedHistory.isEmpty ? 58 : CGFloat(min(displayedHistory.count, 7)) * 64
-        let height: CGFloat = min(500, 42 + rowHeight)
-        let y = visible.midY - (height / 2)
-        return NSRect(x: visible.midX - (width / 2),
-                      y: y,
-                      width: width,
-                      height: height)
+        let visible = screenForRecordingHUD().visibleFrame
+        let width = min(CGFloat(660), visible.width-48)
+        let height = min(audioFileTranscriptionState == nil ? CGFloat(340) : 164, visible.height-48)
+        let y = min(visible.maxY-height-24, visible.midY-height/2+visible.height*0.12)
+        return NSRect(x: visible.midX-width/2, y: y, width: width, height: height)
     }
 
-    private func makeHistoryOverlayContent() -> NSView {
-        historyOverlayRows.removeAll(keepingCapacity: true)
+
+
+    private func makeHistoryOverlayContent(surface existingSurface: SpotlightPanelSurface? = nil) -> NSView {
+        historyArchiveView = nil
         let frame = NSRect(origin: .zero, size: historyOverlayFrame().size)
-        let root = NSVisualEffectView(frame: frame)
-        root.material = .underWindowBackground
-        root.blendingMode = .behindWindow
-        root.state = .active
-        root.wantsLayer = true
-        root.layer?.cornerRadius = 22
-        root.layer?.cornerCurve = .continuous
-        root.layer?.masksToBounds = true
-        root.layer?.borderWidth = 1
-        root.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.16).cgColor
-
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -12),
-        ])
-
-        let actions = NSView()
-        actions.translatesAutoresizingMaskIntoConstraints = false
-
-        let leadingActions = NSStackView()
-        leadingActions.orientation = .horizontal
-        leadingActions.spacing = 8
-        leadingActions.alignment = .centerY
-        leadingActions.translatesAutoresizingMaskIntoConstraints = false
-        leadingActions.addArrangedSubview(HistoryToolbarButton(
-            symbolName: "chart.xyaxis.line",
-            accessibilityDescription: "Статистика",
-            toolTip: "Статистика",
-            target: self,
-            action: #selector(showStatisticsFromHistoryOverlayClicked(_:))
-        ))
-        leadingActions.addArrangedSubview(HistoryToolbarButton(
-            symbolName: "waveform.badge.plus",
-            accessibilityDescription: "Транскрибировать аудиофайлы",
-            toolTip: "Выбрать аудиофайлы для транскрибации",
-            target: self,
-            action: #selector(transcribeAudioFilesFromHistoryOverlayClicked(_:))
-        ))
-
-        let navigation = NSStackView()
-        navigation.orientation = .horizontal
-        navigation.spacing = 4
-        navigation.alignment = .centerY
-        navigation.translatesAutoresizingMaskIntoConstraints = false
-        let previousPage = HistoryToolbarButton(
-            symbolName: "chevron.left",
-            accessibilityDescription: "Предыдущие транскрипции",
-            toolTip: "Более новые транскрипции",
-            target: self,
-            action: #selector(showPreviousHistoryPageClicked(_:))
-        )
-        previousPage.isEnabled = historyOverlayPage > 0
-        previousPage.alphaValue = previousPage.isEnabled ? 1 : 0.28
-        navigation.addArrangedSubview(previousPage)
-        let pageLabel = HistoryItemLabel("\(historyOverlayPage + 1) / \(historyOverlayPageCount)")
-        pageLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        pageLabel.textColor = .secondaryLabelColor
-        pageLabel.alignment = .center
-        pageLabel.widthAnchor.constraint(equalToConstant: 42).isActive = true
-        navigation.addArrangedSubview(pageLabel)
-        let nextPage = HistoryToolbarButton(
-            symbolName: "chevron.right",
-            accessibilityDescription: "Следующие транскрипции",
-            toolTip: "Более старые транскрипции",
-            target: self,
-            action: #selector(showNextHistoryPageClicked(_:))
-        )
-        nextPage.isEnabled = historyOverlayPage + 1 < historyOverlayPageCount
-        nextPage.alphaValue = nextPage.isEnabled ? 1 : 0.28
-        navigation.addArrangedSubview(nextPage)
-
-        let settingsButton = HistoryToolbarButton(
-            symbolName: "gearshape",
-            accessibilityDescription: "Настройки",
-            toolTip: "Настройки",
-            target: self,
-            action: #selector(showSetupFromHistoryOverlayClicked(_:))
-        )
-        settingsButton.translatesAutoresizingMaskIntoConstraints = false
-
-        actions.addSubview(leadingActions)
-        actions.addSubview(navigation)
-        actions.addSubview(settingsButton)
-        NSLayoutConstraint.activate([
-            actions.heightAnchor.constraint(equalToConstant: 32),
-            leadingActions.leadingAnchor.constraint(equalTo: actions.leadingAnchor),
-            leadingActions.centerYAnchor.constraint(equalTo: actions.centerYAnchor),
-            navigation.centerXAnchor.constraint(equalTo: actions.centerXAnchor),
-            navigation.centerYAnchor.constraint(equalTo: actions.centerYAnchor),
-            settingsButton.trailingAnchor.constraint(equalTo: actions.trailingAnchor),
-            settingsButton.centerYAnchor.constraint(equalTo: actions.centerYAnchor),
-        ])
-        stack.addArrangedSubview(actions)
-        actions.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
+        let surface = existingSurface ?? SpotlightPanelSurface(frame: frame)
+        let root = surface.contentView
+        root.subviews.forEach { $0.removeFromSuperview() }
+        firstRunView = nil
+        if firstRunActive {
+            let view = FirstRunView(frame: root.bounds)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            view.onContinue = { [weak self] in self?.continueFirstRun() }
+            view.onLater = { [weak self] in self?.closeHistoryOverlay() }
+            view.onSettings = { [weak self] in
+                guard let self else { return }
+                self.showSetupFromHistoryOverlayClicked(self)
+            }
+            root.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+                view.topAnchor.constraint(equalTo: root.topAnchor),
+                view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            ])
+            firstRunView = view
+            refreshFirstRun()
+            return surface
+        }
         if let state = audioFileTranscriptionState {
             let progress = makeAudioFileTranscriptionProgressView(state)
-            stack.addArrangedSubview(progress)
-            progress.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            return root
+            progress.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(progress)
+            NSLayoutConstraint.activate([
+                progress.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+                progress.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+                progress.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
+                progress.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -16),
+            ])
+            return surface
         }
-
-        let displayedHistory = historyOverlayPageEntries
-        if displayedHistory.isEmpty {
-            let empty = HistoryItemLabel("No dictations yet")
-            empty.font = .systemFont(ofSize: 13)
-            empty.textColor = .secondaryLabelColor
-            empty.alignment = .center
-            stack.addArrangedSubview(empty)
-            empty.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        } else {
-            for item in displayedHistory {
-                let row = historyOverlayRow(index: item.archiveIndex, entry: item.entry)
-                historyOverlayRows.append(row)
-                stack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        let archive = HistoryArchiveView(frame: root.bounds)
+        archive.translatesAutoresizingMaskIntoConstraints = false
+        archive.onCopy = { [weak self] text in
+            self?.copyHistoryText(text)
+        }
+        archive.onDelete = { [weak self] index in self?.deleteHistoryOverlayItem(at: index) }
+        archive.onClose = { [weak self] in self?.closeHistoryOverlay() }
+        archive.onAction = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .statistics: self.showStatisticsFromHistoryOverlayClicked(self)
+            case .importAudio: self.transcribeAudioFilesFromHistoryOverlayClicked(self)
+            case .settings: self.showSetupFromHistoryOverlayClicked(self)
             }
         }
-
-        return root
+        root.addSubview(archive)
+        NSLayoutConstraint.activate([
+            archive.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            archive.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            archive.topAnchor.constraint(equalTo: root.topAnchor),
+            archive.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        historyArchiveView = archive
+        archive.update(entries: history.map(\.text), resetSearch: true)
+        if !CommandLine.arguments.contains("--diagnose-spotlight-panels") {
+            historyControls.attachHistoryControls(archive)
+        }
+        return surface
     }
+
+
+
+
+
+
+
+
+
+
 
     private func makeAudioFileTranscriptionProgressView(_ state: AudioFileTranscriptionProgressState) -> NSView {
         let container = NSStackView()
@@ -15409,42 +16310,19 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         audioFileTranscriptionProgressIndicator?.doubleValue = state.overallProgress
     }
 
-    private func historyOverlayRow(index: Int, entry: TranscriptHistoryEntry) -> HistoryTranscriptItemView {
-        HistoryTranscriptItemView(transcript: entry.text,
-                                  preview: previewLine(for: entry.text),
-                                  transcriptionDurationSeconds: entry.transcriptionDurationSeconds,
-                                  asrTiming: entry.asrTiming,
-                                  historyIndex: index,
-                                  target: self,
-                                  action: #selector(historyOverlayItemClicked(_:)),
-                                  onDelete: { [weak self] historyIndex in
-                                      self?.deleteHistoryOverlayItem(at: historyIndex)
-                                  })
-    }
 
-    @objc private func historyOverlayItemClicked(_ sender: HistoryTranscriptItemView) {
-        copyHistoryText(sender.transcript)
-        closeHistoryOverlay()
-    }
 
-    @objc private func showPreviousHistoryPageClicked(_ sender: Any) {
-        guard historyOverlayPage > 0 else { return }
-        historyOverlayPage -= 1
-        showHistoryOverlay()
-    }
 
-    @objc private func showNextHistoryPageClicked(_ sender: Any) {
-        guard historyOverlayPage + 1 < historyOverlayPageCount else { return }
-        historyOverlayPage += 1
-        showHistoryOverlay()
-    }
+
+
+
+
 
     private func deleteHistoryOverlayItem(at historyIndex: Int) {
         let next = transcriptHistoryArchive(history, removing: historyIndex)
         guard next != history else { return }
         history = next
         settings.recentTranscriptEntries = history
-        clampHistoryOverlayPage()
         log("history entry deleted from overlay (\(visibleHistory.count) visible, \(history.count) archived)")
         rebuildMenu()
         showHistoryOverlay()
@@ -15459,7 +16337,6 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !history.isEmpty else { return }
         let count = history.count
         history.removeAll()
-        historyOverlayPage = 0
         settings.recentTranscriptEntries = []
         log("history cleared from overlay (\(count) entries)")
         rebuildMenu()
@@ -15474,71 +16351,43 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let panel = historyOverlayWindow, historyOverlayPresented || panel.isVisible else { return }
         historyOverlayAnimationToken += 1
         historyOverlayPresented = false
+        if firstRunActive {
+            firstRunRefreshTimer?.invalidate()
+            firstRunRefreshTimer = nil
+        }
+        historyArchiveView?.clearToolbarHover()
+        historyArchiveView?.cancelCopyFeedback()
         stopHistoryOverlayDismissMonitoring()
-        let token = historyOverlayAnimationToken
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.08
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        } completionHandler: { [weak self, weak panel] in
-            Task { @MainActor in
-                guard let self, let panel,
-                      self.historyOverlayAnimationToken == token else { return }
-                panel.orderOut(nil)
-                panel.alphaValue = 1
-                if self.audioFileTranscriptionState?.isRunning == false {
-                    self.audioFileTranscriptionState = nil
-                    self.audioFileTranscriptionProgressIndicator = nil
-                    self.audioFileTranscriptionTitleLabel = nil
-                    self.audioFileTranscriptionDetailLabel = nil
-                }
-            }
+        panel.orderOut(nil)
+        if audioFileTranscriptionState?.isRunning == false {
+            audioFileTranscriptionState = nil
+            audioFileTranscriptionProgressIndicator = nil
+            audioFileTranscriptionTitleLabel = nil
+            audioFileTranscriptionDetailLabel = nil
         }
     }
 
     private func startHistoryOverlayDismissMonitoring() {
         stopHistoryOverlayDismissMonitoring()
-
+        guard !firstRunActive else { return }
         historyOverlayGlobalDismissMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.closeHistoryOverlay()
+                guard let self else { return }
+                self.closeHistoryOverlay()
             }
         }
-
         historyOverlayLocalDismissMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
-            let shouldConsume = MainActor.assumeIsolated { () -> Bool in
-                guard let self else { return false }
-                guard let panel = self.historyOverlayWindow else { return false }
-                let screenPoint = NSEvent.mouseLocation
-                guard panel.frame.contains(screenPoint) else {
-                    self.closeHistoryOverlay()
-                    return false
-                }
-
-                let windowPoint = panel.convertPoint(fromScreen: screenPoint)
-                let rows = self.historyOverlayRows
-                for row in rows {
-                    guard let hitAction = row.hitAction(atWindowPoint: windowPoint) else { continue }
-                    switch hitAction {
-                    case .copy(let transcript):
-                        self.copyHistoryText(transcript)
-                        DispatchQueue.main.async { [weak self] in
-                            self?.closeHistoryOverlay()
-                        }
-                    case .delete(let historyIndex):
-                        DispatchQueue.main.async { [weak self] in
-                            self?.deleteHistoryOverlayItem(at: historyIndex)
-                        }
-                    }
-                    return true
-                }
-                return false
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.historyOverlayWindow,
+                      self.historyOverlayPresented else { return }
+                if self.historyArchiveView?.ownsControlWindow(event.window) == true { return }
+                if !panel.frame.contains(NSEvent.mouseLocation) { self.closeHistoryOverlay() }
             }
-            return shouldConsume ? nil : event
+            return event
         }
     }
 
@@ -15554,12 +16403,16 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func transcribeAudioFilesFromHistoryOverlayClicked(_ sender: Any) {
-        guard audioFileTranscriptionTask == nil else {
-            if settings.playFeedbackSounds { Sounds.playError() }
+        guard !isRecording, recordingAudioStartupID == nil else {
+            historyArchiveView?.showImportNotice("Сначала завершите запись")
             return
         }
-        guard isReady, !isRecording, recordingAudioStartupID == nil, !isBusy, !isTerminating else {
-            flashErrorFeedback()
+        guard audioFileTranscriptionTask == nil, !isBusy else {
+            historyArchiveView?.showImportNotice("Дождитесь завершения текущей транскрибации")
+            return
+        }
+        guard isReady, !isTerminating else {
+            historyArchiveView?.showImportNotice("Транскрибация ещё не готова")
             return
         }
 
@@ -15578,20 +16431,37 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard response == .OK, let self else { return }
                 let urls = panel.urls.filter { $0.isFileURL }
                 guard !urls.isEmpty else { return }
-                self.startAudioFileTranscription(urls)
+                self.startAudioFileTranscription(SelectedAudioFiles(urls))
             }
         }
     }
 
-    private func startAudioFileTranscription(_ urls: [URL]) {
+    private func startAudioFileTranscription(_ selection: SelectedAudioFiles) {
+        let urls = selection.urls
         guard audioFileTranscriptionTask == nil,
               isReady, !isRecording, !isBusy, !isTerminating,
               !urls.isEmpty else { return }
 
-        let outputDirectory = URL(
-            fileURLWithPath: settings.audioFileTranscriptionOutputDirectory,
-            isDirectory: true
-        ).standardizedFileURL
+        let outputAccess: ScopedFileAccess?
+        let outputDirectory: URL
+        if AppDistribution.isAppStore {
+            do {
+                guard let bookmark = settings.audioFileOutputBookmark else { throw ScopedFileAccess.unavailable() }
+                let access = try ScopedFileAccess(bookmark: bookmark)
+                outputAccess = access
+                outputDirectory = access.url
+                let savedBookmark = access.refreshedBookmark ?? bookmark
+                settings.audioFileTranscriptionOutputDirectory = access.url.path
+                settings.audioFileOutputBookmark = savedBookmark
+            } catch {
+                chooseOutputFolderForTranscription(selection)
+                return
+            }
+        } else {
+            outputAccess = nil
+            outputDirectory = URL(fileURLWithPath: settings.audioFileTranscriptionOutputDirectory,
+                isDirectory: true).standardizedFileURL
+        }
         audioFileTranscriptionGeneration += 1
         let generation = audioFileTranscriptionGeneration
         audioFileTranscriptionState = AudioFileTranscriptionProgressState(totalCount: urls.count)
@@ -15601,7 +16471,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showHistoryOverlay()
         log("audio file transcription started (\(urls.count) files → \(outputDirectory.path))")
 
-        audioFileTranscriptionTask = Task { @MainActor [weak self] in
+        audioFileTranscriptionTask = Task { @MainActor [weak self, selection, outputAccess] in
+            defer { withExtendedLifetime((selection, outputAccess)) {} }
             guard let self else { return }
             do {
                 try FileManager.default.createDirectory(at: outputDirectory,
@@ -15673,6 +16544,32 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func chooseOutputFolderForTranscription(_ selection: SelectedAudioFiles) {
+        let panel = NSOpenPanel()
+        panel.title = "Папка для транскрипций"
+        panel.message = "Выберите папку для готовых текстовых файлов. Доступ сохранится для следующих запусков."
+        panel.prompt = "Выбрать"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.begin { [weak self, selection] response in
+            Task { @MainActor in
+                guard response == .OK, let self, let url = panel.url else { return }
+                let access = ScopedFileAccess(selectedURL: url)
+                defer { withExtendedLifetime(access) {} }
+                do {
+                    let bookmark = try ScopedFileAccess.bookmark(for: access.url)
+                    self.settings.audioFileTranscriptionOutputDirectory = access.url.path
+                    self.settings.audioFileOutputBookmark = bookmark
+                    self.startAudioFileTranscription(selection)
+                } catch {
+                    self.historyArchiveView?.showImportNotice("Не удалось сохранить доступ к папке. Выберите её повторно.")
+                }
+            }
+        }
+    }
+
     private func finishAudioFileTranscription(generation: Int,
                                               directoryError: String? = nil) {
         guard audioFileTranscriptionGeneration == generation else { return }
@@ -15696,7 +16593,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         log("audio file transcription finished (\(savedCount) saved, \(failedCount) failed)")
         let didRestartAudio = runDeferredAudioRouteRefreshIfNeeded()
         if !didRestartAudio {
-            scheduleAudioIdleStop(reason: "audio file transcription finished")
+            closeIdleAudioInputIfNeeded(reason: "audio file transcription finished")
         }
     }
 
@@ -15705,30 +16602,24 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    @objc private func showStatisticsFromHistoryOverlayClicked(_ sender: Any) {
+    @objc fileprivate func showStatisticsFromHistoryOverlayClicked(_ sender: Any) {
+        guard settings.usageStatisticsEnabled else { return }
         closeHistoryOverlay()
         showStatisticsOverlay()
     }
 
     private func showStatisticsOverlay() {
+        guard settings.usageStatisticsEnabled else { return }
         let panel = statisticsOverlayWindow ?? makeStatisticsOverlayWindow()
         statisticsOverlayWindow = panel
         panel.contentView = makeStatisticsOverlayContent()
         let finalFrame = statisticsOverlayFrame()
         statisticsOverlayAnimationToken += 1
         statisticsOverlayPresented = true
-        panel.alphaValue = 0
-        panel.setFrame(finalFrame.offsetBy(dx: 0, dy: -7), display: false)
         NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        SpotlightPanelMotion.present(panel, frame: finalFrame)
         startStatisticsOverlayDismissMonitoring()
 
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-            panel.animator().setFrame(finalFrame, display: true)
-        }
         log("statistics overlay shown")
     }
 
@@ -15737,12 +16628,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                         styleMask: [.borderless, .fullSizeContentView],
                                         backing: .buffered,
                                         defer: false)
+        panel.title = localizedText("Статистика — SuperDictate", "Statistics — SuperDictate", language: settings.interfaceLanguage)
         panel.isMovable = false
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = false
+        panel.hasShadow = true
+        panel.animationBehavior = .none
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.delegate = self
@@ -15753,8 +16646,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func statisticsOverlayFrame() -> NSRect {
         let screen = screenForRecordingHUD()
         let visible = screen.visibleFrame
-        let width = min(CGFloat(1_140), visible.width - 40)
-        let height = min(CGFloat(750), visible.height - 40)
+        let width = min(CGFloat(720), visible.width - 48)
+        let height = min(CGFloat(470), visible.height - 48)
         return NSRect(x: visible.midX - (width / 2),
                       y: visible.midY - (height / 2),
                       width: width,
@@ -15762,219 +16655,42 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func makeStatisticsOverlayContent() -> NSView {
-        let calendar = Calendar.current
-        let snapshot = lastSevenCompletedDictationUsage(
-            settings.dailyDictationUsage,
-            referenceDate: Date(),
-            calendar: calendar
-        )
-        let frame = NSRect(origin: .zero, size: statisticsOverlayFrame().size)
-        let root = NSVisualEffectView(frame: frame)
-        root.material = .underWindowBackground
-        root.blendingMode = .behindWindow
-        root.state = .active
-        root.wantsLayer = true
-        root.layer?.cornerRadius = 26
-        root.layer?.cornerCurve = .continuous
-        root.layer?.masksToBounds = true
-        root.layer?.borderWidth = 1
-        root.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.16).cgColor
-
-        let header = NSView()
-        header.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(header)
-
-        let backButton = HistoryToolbarButton(
-            symbolName: "clock.arrow.circlepath",
-            accessibilityDescription: "История",
-            toolTip: "Вернуться к истории",
-            target: self,
-            action: #selector(showHistoryFromStatisticsOverlayClicked(_:))
-        )
-        backButton.translatesAutoresizingMaskIntoConstraints = false
-        header.addSubview(backButton)
-
-        let title = HistoryItemLabel("Статистика")
-        title.font = .systemFont(ofSize: 28, weight: .bold)
-        title.textColor = .labelColor
-        title.translatesAutoresizingMaskIntoConstraints = false
-        header.addSubview(title)
-
-        let subtitle = HistoryItemLabel("\(russianUsageDateRange(snapshot, calendar: calendar)) · сегодня не учитывается")
-        subtitle.font = .systemFont(ofSize: 14, weight: .regular)
-        subtitle.textColor = .secondaryLabelColor
-        subtitle.translatesAutoresizingMaskIntoConstraints = false
-        header.addSubview(subtitle)
-
-        let metrics = NSStackView()
-        metrics.orientation = .horizontal
-        metrics.alignment = .top
-        metrics.distribution = .fillEqually
-        metrics.spacing = 14
-        metrics.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(metrics)
-
-        let metricCards = [
-            UsageMetricCard(symbolName: "textformat",
-                            tint: .systemPink,
-                            title: "СИМВОЛЫ",
-                            value: formattedUsageInteger(snapshot.totalCharacters),
-                            detail: "в готовом тексте"),
-            UsageMetricCard(symbolName: "waveform",
-                            tint: .systemBlue,
-                            title: "ДИКТОВКИ",
-                            value: formattedUsageInteger(snapshot.totalDictations),
-                            detail: "завершённые записи"),
-            UsageMetricCard(symbolName: "mic.fill",
-                            tint: .systemOrange,
-                            title: "ВРЕМЯ РЕЧИ",
-                            value: formattedUsageDuration(snapshot.totalAudioSeconds),
-                            detail: "суммарно"),
-            UsageMetricCard(symbolName: "bolt.fill",
-                            tint: .systemGreen,
-                            title: "ТРАНСКРИПЦИЯ",
-                            value: formattedUsageSeconds(snapshot.averageASRSeconds),
-                            detail: "в среднем"),
-        ]
-        metricCards.forEach(metrics.addArrangedSubview)
-
-        let charts = NSStackView()
-        charts.orientation = .horizontal
-        charts.alignment = .top
-        charts.distribution = .fill
-        charts.spacing = 14
-        charts.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(charts)
-
-        let chartContainer = NSView()
-        chartContainer.wantsLayer = true
-        chartContainer.layer?.cornerRadius = 16
-        chartContainer.layer?.cornerCurve = .continuous
-        chartContainer.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.25).cgColor
-        chartContainer.layer?.borderWidth = 1
-        chartContainer.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.12).cgColor
-        chartContainer.translatesAutoresizingMaskIntoConstraints = false
-        charts.addArrangedSubview(chartContainer)
-
-        let chartTitle = HistoryItemLabel("Написанный текст")
-        chartTitle.font = .systemFont(ofSize: 17, weight: .semibold)
-        chartTitle.textColor = .labelColor
-        chartTitle.translatesAutoresizingMaskIntoConstraints = false
-        chartContainer.addSubview(chartTitle)
-
-        let chartUnit = HistoryItemLabel("символы")
-        chartUnit.font = .systemFont(ofSize: 13, weight: .medium)
-        chartUnit.textColor = .tertiaryLabelColor
-        chartUnit.alignment = .right
-        chartUnit.translatesAutoresizingMaskIntoConstraints = false
-        chartContainer.addSubview(chartUnit)
-
-        let chart = DictationUsageChartView(snapshot: snapshot, calendar: calendar)
-        chart.translatesAutoresizingMaskIntoConstraints = false
-        chartContainer.addSubview(chart)
-
-        let speechChartContainer = NSView()
-        speechChartContainer.wantsLayer = true
-        speechChartContainer.layer?.cornerRadius = 16
-        speechChartContainer.layer?.cornerCurve = .continuous
-        speechChartContainer.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.25).cgColor
-        speechChartContainer.layer?.borderWidth = 1
-        speechChartContainer.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.12).cgColor
-        speechChartContainer.translatesAutoresizingMaskIntoConstraints = false
-        charts.addArrangedSubview(speechChartContainer)
-
-        let speechChartTitle = HistoryItemLabel("Время речи")
-        speechChartTitle.font = .systemFont(ofSize: 17, weight: .semibold)
-        speechChartTitle.textColor = .labelColor
-        speechChartTitle.translatesAutoresizingMaskIntoConstraints = false
-        speechChartContainer.addSubview(speechChartTitle)
-
-        let speechChartUnit = HistoryItemLabel("минуты")
-        speechChartUnit.font = .systemFont(ofSize: 13, weight: .medium)
-        speechChartUnit.textColor = .tertiaryLabelColor
-        speechChartUnit.alignment = .right
-        speechChartUnit.translatesAutoresizingMaskIntoConstraints = false
-        speechChartContainer.addSubview(speechChartUnit)
-
-        let speechChart = DictationSpeechTimeChartView(snapshot: snapshot, calendar: calendar)
-        speechChart.translatesAutoresizingMaskIntoConstraints = false
-        speechChartContainer.addSubview(speechChart)
-
-        let footerIcon = NSImageView()
-        footerIcon.image = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent",
-                                   accessibilityDescription: "Эффективность")?
-            .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold))
-        footerIcon.image?.isTemplate = true
-        footerIcon.contentTintColor = .systemGreen
-        footerIcon.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(footerIcon)
-
-        let footerText: String
-        if snapshot.totalDictations > 0 {
-            footerText = "В среднем \(formattedUsageInteger(Int(snapshot.averageCharactersPerDictation.rounded()))) символов за диктовку · обработка в \(String(format: "%.1f", snapshot.realtimeSpeedRatio).replacingOccurrences(of: ".", with: ","))× быстрее длительности речи"
-        } else {
-            footerText = "Статистика начнёт заполняться после завершённых диктовок"
-        }
-        let footer = HistoryItemLabel(footerText)
-        footer.font = .systemFont(ofSize: 14, weight: .medium)
-        footer.textColor = .secondaryLabelColor
-        footer.lineBreakMode = .byTruncatingTail
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(footer)
-
+        let surface = SpotlightPanelSurface(frame: NSRect(origin: .zero, size: statisticsOverlayFrame().size))
+        let view = UsageStatisticsView(stats: settings.dailyDictationUsage, language: settings.interfaceLanguage)
+        statisticsView = view
+        view.onBack = { [weak self] in self?.showHistoryFromStatisticsOverlayClicked(self as Any) }
+        view.onReset = { [weak self] in self?.resetUsageStatistics() }
+        view.translatesAutoresizingMaskIntoConstraints = false
+        surface.contentView.addSubview(view)
         NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 22),
-            header.heightAnchor.constraint(equalToConstant: 60),
-            backButton.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            backButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            title.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: 14),
-            title.topAnchor.constraint(equalTo: header.topAnchor),
-            subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 3),
-            subtitle.trailingAnchor.constraint(lessThanOrEqualTo: header.trailingAnchor),
-
-            metrics.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            metrics.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            metrics.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 18),
-            metrics.heightAnchor.constraint(equalToConstant: 136),
-
-            charts.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            charts.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            charts.topAnchor.constraint(equalTo: metrics.bottomAnchor, constant: 18),
-            charts.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -17),
-            chartContainer.heightAnchor.constraint(equalTo: charts.heightAnchor),
-            speechChartContainer.heightAnchor.constraint(equalTo: charts.heightAnchor),
-            chartContainer.widthAnchor.constraint(equalTo: speechChartContainer.widthAnchor, multiplier: 1.48),
-
-            chartTitle.leadingAnchor.constraint(equalTo: chartContainer.leadingAnchor, constant: 20),
-            chartTitle.topAnchor.constraint(equalTo: chartContainer.topAnchor, constant: 18),
-            chartUnit.trailingAnchor.constraint(equalTo: chartContainer.trailingAnchor, constant: -20),
-            chartUnit.centerYAnchor.constraint(equalTo: chartTitle.centerYAnchor),
-            chart.leadingAnchor.constraint(equalTo: chartContainer.leadingAnchor),
-            chart.trailingAnchor.constraint(equalTo: chartContainer.trailingAnchor),
-            chart.topAnchor.constraint(equalTo: chartTitle.bottomAnchor, constant: 8),
-            chart.bottomAnchor.constraint(equalTo: chartContainer.bottomAnchor, constant: -8),
-
-            speechChartTitle.leadingAnchor.constraint(equalTo: speechChartContainer.leadingAnchor, constant: 20),
-            speechChartTitle.topAnchor.constraint(equalTo: speechChartContainer.topAnchor, constant: 18),
-            speechChartUnit.trailingAnchor.constraint(equalTo: speechChartContainer.trailingAnchor, constant: -20),
-            speechChartUnit.centerYAnchor.constraint(equalTo: speechChartTitle.centerYAnchor),
-            speechChart.leadingAnchor.constraint(equalTo: speechChartContainer.leadingAnchor),
-            speechChart.trailingAnchor.constraint(equalTo: speechChartContainer.trailingAnchor),
-            speechChart.topAnchor.constraint(equalTo: speechChartTitle.bottomAnchor, constant: 8),
-            speechChart.bottomAnchor.constraint(equalTo: speechChartContainer.bottomAnchor, constant: -8),
-
-            footerIcon.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 28),
-            footerIcon.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -25),
-            footerIcon.widthAnchor.constraint(equalToConstant: 18),
-            footerIcon.heightAnchor.constraint(equalToConstant: 18),
-            footer.leadingAnchor.constraint(equalTo: footerIcon.trailingAnchor, constant: 10),
-            footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -26),
-            footer.centerYAnchor.constraint(equalTo: footerIcon.centerYAnchor),
+            view.leadingAnchor.constraint(equalTo: surface.contentView.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: surface.contentView.trailingAnchor),
+            view.topAnchor.constraint(equalTo: surface.contentView.topAnchor),
+            view.bottomAnchor.constraint(equalTo: surface.contentView.bottomAnchor),
         ])
-        return root
+        return surface
+    }
+
+    private func resetUsageStatistics() {
+        guard settings.usageStatisticsEnabled, statisticsOverlayPresented else { return }
+        stopStatisticsOverlayDismissMonitoring()
+        defer {
+            if statisticsOverlayPresented { startStatisticsOverlayDismissMonitoring() }
+        }
+        let language = settings.interfaceLanguage
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = localizedText("Сбросить статистику?", "Reset statistics?", language: language)
+        alert.informativeText = localizedText(
+            "Будут удалены только счётчики использования. История диктовок останется.",
+            "Only usage totals will be deleted. Your dictation history will be kept.", language: language)
+        alert.addButton(withTitle: localizedText("Отмена", "Cancel", language: language))
+        alert.addButton(withTitle: localizedText("Сбросить", "Reset", language: language))
+        guard alert.runModal() == .alertSecondButtonReturn,
+              settings.usageStatisticsEnabled, statisticsOverlayPresented else { return }
+        settings.dailyDictationUsage = []
+        settings.didImportDictationUsageLog = true
+        statisticsView?.update([])
     }
 
     @objc private func showHistoryFromStatisticsOverlayClicked(_ sender: Any) {
@@ -15991,13 +16707,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statisticsOverlayPresented = false
         stopStatisticsOverlayDismissMonitoring()
         let token = statisticsOverlayAnimationToken
-        let finalFrame = statisticsOverlayFrame().offsetBy(dx: 0, dy: -5)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.10
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-            panel.animator().setFrame(finalFrame, display: true)
-        } completionHandler: { [weak self, weak panel] in
+        SpotlightPanelMotion.dismiss(panel) { [weak self, weak panel] in
             Task { @MainActor in
                 guard let self, let panel,
                       self.statisticsOverlayAnimationToken == token else { return }
@@ -16040,21 +16750,24 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func showSetupFromHistoryOverlayClicked(_ sender: Any) {
         closeHistoryOverlay()
-        openControlPanelFromAgent()
+        historyControls.showHistorySettings()
     }
 
     @objc private func quitClicked(_ sender: NSMenuItem) {
-        guard confirmStopDictation() else { return }
-        NSApp.terminate(self)
+        requestApplicationQuit()
     }
 
     private func confirmStopDictation() -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Stop SuperDictate?"
-        alert.informativeText = "The \(hotkey.hotkey.name) dictation shortcut will stop until you open SuperDictate again. Use Close to hide windows while keeping dictation running."
-        alert.addButton(withTitle: "Keep Running")
-        alert.addButton(withTitle: "Stop Dictation")
+        let language = settings.interfaceLanguage
+        alert.messageText = localizedText("Выйти из SuperDictate?", "Quit SuperDictate?", language: language)
+        alert.informativeText = localizedText(
+            "Диктовка и горячие клавиши перестанут работать до следующего запуска SuperDictate. Чтобы оставить диктовку включённой, достаточно закрыть окно истории.",
+            "Dictation and shortcuts will stop until you open SuperDictate again. Close the history window to keep dictation running.",
+            language: language)
+        alert.addButton(withTitle: localizedText("Продолжить работу", "Keep Running", language: language))
+        alert.addButton(withTitle: localizedText("Выйти", "Quit", language: language))
         return alert.runModal() == .alertSecondButtonReturn
     }
 
@@ -16141,14 +16854,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func publishAgentState(status explicitStatus: String? = nil,
                                    detail explicitDetail: String? = nil) {
+        guard publishesRuntimeState else { return }
         let statusDetail = agentStateStatusDetail()
         let missing = missingPermissions().map(\.rawValue)
-        AgentRuntimeStateStore.write(
-            AgentRuntimeState(status: explicitStatus ?? statusDetail.status,
+        let snapshot = AgentRuntimeState(status: explicitStatus ?? statusDetail.status,
                               detail: explicitDetail ?? statusDetail.detail,
                               updatedAt: Date().timeIntervalSince1970,
                               pid: getpid(),
-                              isReady: isReady,
+                              isReady: isReady && !settings.dictationPaused,
                               isRecording: isRecording,
                               isTranscribing: isBusy,
                               speechModelReady: isSpeechModelReady,
@@ -16161,8 +16874,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                               modelDownloadTotalBytes: speechModelDownloadMetrics?.totalBytes,
                               modelDownloadBytesPerSecond: speechModelDownloadMetrics?.bytesPerSecond,
                               modelDownloadEstimatedSecondsRemaining: speechModelDownloadMetrics?.estimatedSecondsRemaining,
-                              modelDownloadProgressUpdatedAt: speechModelDownloadProgressUpdatedAt)
-        )
+                              modelDownloadProgressUpdatedAt: speechModelDownloadProgressUpdatedAt,
+                              isPreparing: startupTask != nil || isRestartingAudioInput
+                                || isSwitchingSpeechModel || isResettingSpeechModelCache)
+        latestRuntimeState = snapshot
+        AgentRuntimeStateStore.write(snapshot)
+        historyControls.refreshHistoryControls()
     }
 
     private func agentStateStatusDetail() -> (status: String, detail: String) {
@@ -16172,6 +16889,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isBusy {
             return ("transcribing", "Transcribing your last recording.")
         }
+        if settings.dictationPaused { return ("paused", "Dictation is paused. History and settings remain available.") }
         if isReady {
             let verb = settings.triggerMode == .hold ? "Hold" : "Press"
             return ("ready", "\(verb) \(hotkey.hotkey.name) to dictate.")
@@ -16231,7 +16949,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         // Update submenu (lazy — only present when an update exists).
-        if let release = pendingUpdate, !settings.skippedVersions.contains(release.version) {
+        if AppDistribution.allowsSelfUpdates, let release = pendingUpdate,
+           !settings.skippedVersions.contains(release.version) {
             menu.addItem(buildUpdateItem(for: release))
             menu.addItem(.separator())
         }
@@ -16326,9 +17045,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                       keyEquivalent: "")
         checkUpdates.target = self
         checkUpdates.isEnabled = !isCheckingForUpdates && !isTerminating
-        sub.addItem(checkUpdates)
-
-        sub.addItem(.separator())
+        if AppDistribution.allowsSelfUpdates {
+            sub.addItem(checkUpdates)
+            sub.addItem(.separator())
+        }
 
         let about = NSMenuItem(title: "About SuperDictate",
                                action: #selector(showAboutClicked(_:)),
@@ -16405,6 +17125,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isBusy {
             return "Transcribing..."
         }
+        if settings.dictationPaused { return "Диктовка приостановлена" }
         if isReady {
             let hk = hotkey.hotkey.name
             let verb = settings.triggerMode == .hold ? "Hold" : "Press"
@@ -16999,7 +17720,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                               keyEquivalent: "")
         mute.target = self
         mute.state = settings.muteWhileRecording ? .on : .off
-        sub.addItem(mute)
+        if AppDistribution.allowsSystemAudioMute { sub.addItem(mute) }
 
         let sounds = NSMenuItem(title: "Play feedback sounds",
                                 action: #selector(toggleFeedbackSounds(_:)),
@@ -17014,7 +17735,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         automaticUpdates.target = self
         automaticUpdates.state = settings.checkForUpdates ? .on : .off
         automaticUpdates.toolTip = "Periodically checks GitHub for a newer release and only notifies you."
-        sub.addItem(automaticUpdates)
+        if AppDistribution.allowsSelfUpdates { sub.addItem(automaticUpdates) }
 
         let launchAtLogin = NSMenuItem(title: "Launch at Login",
                                        action: #selector(toggleLaunchAtLogin(_:)),
@@ -17064,6 +17785,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                   keyEquivalent: "")
             item.target = self
             item.state = (choice == current) ? .on : .off
+            item.isEnabled = !isRecording && !isBusy && !isTerminating
             item.representedObject = Int(choice.keycode)
             hkSub.addItem(item)
         }
@@ -17102,6 +17824,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                   keyEquivalent: "")
             item.target = self
             item.state = (mode == settings.triggerMode) ? .on : .off
+            item.isEnabled = !isRecording && !isBusy && !isTerminating
             item.representedObject = mode.rawValue
             tmSub.addItem(item)
         }
@@ -17253,24 +17976,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
-    private func cancelAudioIdleStop() {
-        audioIdleStopWorkItem?.cancel()
-        audioIdleStopWorkItem = nil
-    }
-
-    private func scheduleAudioIdleStop(reason: String) {
-        cancelAudioIdleStop()
-        guard audio.isEngineStarted, !isRecording, !isBusy, !isTerminating else { return }
-
-        let work = DispatchWorkItem { [weak self] in
-            self?.closeIdleAudioInputIfNeeded(reason: reason)
-        }
-        audioIdleStopWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + AUDIO_IDLE_STOP_DELAY_SECONDS, execute: work)
-    }
-
     private func stopAudioEngineImmediately() {
-        cancelAudioIdleStop()
         audioConfigurationRecoveryWorkItem?.cancel()
         audioConfigurationRecoveryWorkItem = nil
         if audio.isEngineStarted {
@@ -17280,7 +17986,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func closeIdleAudioInputIfNeeded(reason: String) {
-        guard !isRecording, !isBusy, !isTerminating else { return }
+        guard !isRecording, !audio.isRunning, recordingAudioStartupID == nil, !isTerminating else { return }
         let wasEngineStarted = audio.isEngineStarted
         stopAudioEngineImmediately()
         if wasEngineStarted {
@@ -17289,6 +17995,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func handleAudioConfigurationChange() {
+        guard !settings.dictationPaused else { return }
         guard recordingAudioStartupID == nil else {
             pendingAudioRouteRefresh = true
             return
@@ -17361,6 +18068,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func restartAudioInput(reason: String) {
+        guard !settings.dictationPaused else { return }
         guard recordingAudioStartupID == nil else {
             pendingAudioRouteRefresh = true
             return
@@ -17384,7 +18092,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in
             defer {
                 isRestartingAudioInput = false
+                resumeDeferredSettingsReload()
                 recoverRuntimeAfterWakeIfNeeded(reason: "audio route recovery finished after wake")
+                rebuildMenu()
             }
             do {
                 try await startAudioInputWithRetries(reason: reason,
@@ -17698,7 +18408,6 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.setActivationPolicy(.regular)
         } else {
             NSApp.setActivationPolicy(.accessory)
-            NSApp.hide(nil)
         }
     }
 
@@ -17734,9 +18443,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        let access = ScopedFileAccess(selectedURL: url)
+        defer { withExtendedLifetime(access) {} }
         do {
             try TranscriptCorrectionsTransfer.write(settings.transcriptCorrections, to: url)
+            let bookmark = AppDistribution.isAppStore ? try ScopedFileAccess.bookmark(for: url) : nil
             settings.transcriptCorrectionsSyncFile = url.path
+            settings.correctionsSyncBookmark = bookmark
+            correctionSyncAccess = access
             startCorrectionSyncIfConfigured()
             log("correction sync created file with \(settings.transcriptCorrections.count) corrections")
         } catch {
@@ -17756,7 +18470,10 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.canChooseFiles = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        let access = ScopedFileAccess(selectedURL: url)
+        defer { withExtendedLifetime(access) {} }
         do {
+            let bookmark = AppDistribution.isAppStore ? try ScopedFileAccess.bookmark(for: url) : nil
             let imported = try TranscriptCorrectionsTransfer.readCounted(from: url)
             guard let choice = chooseCorrectionImportMode(imported: imported.corrections,
                                                           originalCount: imported.originalCount,
@@ -17766,6 +18483,8 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let next = corrections(afterApplying: imported.corrections, mode: choice)
             settings.transcriptCorrectionsSyncFile = url.path
+            settings.correctionsSyncBookmark = bookmark
+            correctionSyncAccess = access
             updateTranscriptCorrections(next, writeToSync: false)
             if choice == .merge {
                 guard writeCorrectionsToSyncFile(presentErrors: true) else {
@@ -17906,8 +18625,22 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func correctionSyncFileURL() -> URL? {
         let path = settings.transcriptCorrectionsSyncFile
-        guard !path.isEmpty else { return nil }
-        return URL(fileURLWithPath: path)
+        guard !path.isEmpty else { correctionSyncAccess = nil; return nil }
+        guard AppDistribution.isAppStore else { return URL(fileURLWithPath: path) }
+        if let access = correctionSyncAccess, access.url.path == path { return access.url }
+        guard let bookmark = settings.correctionsSyncBookmark else { return nil }
+        do {
+            let access = try ScopedFileAccess(bookmark: bookmark)
+            let savedBookmark = access.refreshedBookmark ?? bookmark
+            settings.transcriptCorrectionsSyncFile = access.url.path
+            settings.correctionsSyncBookmark = savedBookmark
+            correctionSyncAccess = access
+            return access.url
+        } catch {
+            correctionSyncAccess = nil
+            log("correction sync needs the file to be selected again")
+            return nil
+        }
     }
 
     private func startCorrectionSyncIfConfigured() {
@@ -17992,7 +18725,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         correctionSyncScanInFlight = true
         let lastFingerprint = correctionSyncFileFingerprint
-        Self.correctionSyncScanQueue.async { [weak self] in
+        let access = correctionSyncAccess
+        Self.correctionSyncScanQueue.async { [weak self, access] in
+            defer { withExtendedLifetime(access) {} }
             let outcome = Self.performCorrectionSyncScan(url: url,
                                                          lastFingerprint: lastFingerprint,
                                                          force: force)
@@ -18313,6 +19048,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func applyHotkeyChoice(_ choice: HotkeyChoice) -> Bool {
+        guard !isRecording, !isBusy, !isTerminating else { return false }
         let previous = hotkey.hotkey
 
         guard let recordable = recordableHotkeyChoice(forKeycode: choice.keycode,
@@ -18327,6 +19063,14 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return false
         }
 
+        if let issue = hotkeyConfigurationIssue(dictation: recordable,
+                                                completion: settings.configuredEnterHotkey,
+                                                completionEnabled: settings.alternateCompletionEnabled,
+                                                history: settings.configuredHistoryHotkey,
+                                                triggerMode: settings.triggerMode) {
+            showHotkeyRecordError(hotkeyConfigurationMessage(issue, language: settings.interfaceLanguage))
+            return false
+        }
         settings.setConfiguredHotkey(recordable)
         hotkey.setHotkey(recordable)
         hotkeyTestSucceeded = false
@@ -18414,8 +19158,17 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func selectTriggerMode(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
+        guard !isRecording, !isBusy, !isTerminating,
+              let raw = sender.representedObject as? String,
               let m = TriggerMode(rawValue: raw) else { return }
+        if let issue = hotkeyConfigurationIssue(dictation: settings.configuredHotkey,
+                                                completion: settings.configuredEnterHotkey,
+                                                completionEnabled: settings.alternateCompletionEnabled,
+                                                history: settings.configuredHistoryHotkey,
+                                                triggerMode: m) {
+            showHotkeyRecordError(hotkeyConfigurationMessage(issue, language: settings.interfaceLanguage))
+            return
+        }
         settings.triggerMode = m
         hotkey.setTriggerMode(m)
         rebuildMenu()
@@ -18601,7 +19354,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Model:   \(settings.speechModelProfile.aboutModelText)
 
             Local-only dictation. No cloud transcription, no telemetry.
-            Network: model download, optional update check and install.
+            Network: \(AppDistribution.isAppStore ? "model downloads." : "model download, optional update check and install.")
             Permissions: microphone audio, paste-at-cursor, push-to-talk hotkey.
 
             Open source, based on Parakey by Richard Courtman.
@@ -18624,6 +19377,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Update flow
 
     private func startUpdateCheckLoop() {
+        #if APP_STORE
+        return
+        #else
         guard updateCheckLoopTask == nil else { return }
         updateCheckLoopTask = Task.detached { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(UPDATE_CHECK_FIRST_DELAY_SECONDS * 1_000_000_000))
@@ -18632,6 +19388,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try? await Task.sleep(nanoseconds: UInt64(UPDATE_CHECK_INTERVAL_SECONDS * 1_000_000_000))
             }
         }
+        #endif
     }
 
     /// Silent update check: failures are recorded in diagnostics but
@@ -19152,10 +19909,29 @@ private enum ParakeySelfTest {
         guard arguments.count == 2 else { return fail("usage") }
 
         switch arguments[1] {
+        case "architecture":
+            return runSuite("architecture", ArchitectureChecks.run)
+        case "native-models":
+            return runSuite("native-models", NativeSpeechChecks.run)
         case "agent-lock":
             return runSuite("agent-lock", testAgentInstanceLock)
         case "hotkey":
             return runSuite("hotkey", testHotkey)
+        case "hotkey-dispatch":
+            return MainActor.assumeIsolated {
+                Task { @MainActor in
+                    do {
+                        try await ParakeyApp.testHotkeyDispatch()
+                        print("PASS hotkey-dispatch")
+                        exit(EXIT_SUCCESS)
+                    } catch {
+                        print("FAIL hotkey-dispatch: \(error)")
+                        exit(EXIT_FAILURE)
+                    }
+                }
+                NSApplication.shared.run()
+                return EXIT_FAILURE
+            }
         case "readiness":
             return runSuite("readiness", testReadiness)
         case "paste":
@@ -19178,11 +19954,11 @@ private enum ParakeySelfTest {
             return runSuite("notch-hud", testNotchHUDGeometry)
         case "visual-style":
             return runSuite("visual-style") {
-                try MainActor.assumeIsolated { try SuperDictateControlPanelApp.testRecordingVisualStyle() }
+                try MainActor.assumeIsolated { try AppInterfaceController.testRecordingVisualStyle() }
             }
         case "notch-palette":
             return runSuite("notch-palette") {
-                try MainActor.assumeIsolated { try SuperDictateControlPanelApp.testNotchPalette() }
+                try MainActor.assumeIsolated { try AppInterfaceController.testNotchPalette() }
             }
         case "notch-sound-live":
             return MainActor.assumeIsolated {
@@ -19208,6 +19984,21 @@ private enum ParakeySelfTest {
                         exit(EXIT_SUCCESS)
                     } catch {
                         print("FAIL notch-startup-live: \(error)")
+                        exit(EXIT_FAILURE)
+                    }
+                }
+                NSApplication.shared.run()
+                return EXIT_FAILURE
+            }
+        case "spotlight-panels":
+            return MainActor.assumeIsolated {
+                Task { @MainActor in
+                    do {
+                        try await ParakeyApp.diagnoseSpotlightPanels()
+                        print("PASS spotlight-panels")
+                        exit(EXIT_SUCCESS)
+                    } catch {
+                        print("FAIL spotlight-panels: \(error)")
                         exit(EXIT_FAILURE)
                     }
                 }
@@ -19264,7 +20055,7 @@ private enum ParakeySelfTest {
             return runSuite("local-model-protocol", testLocalModelProtocol)
         case "local-model-ui":
             return runSuite("local-model-ui") {
-                try MainActor.assumeIsolated { try SuperDictateControlPanelApp.testLocalModelDownloadHitTarget() }
+                try MainActor.assumeIsolated { try AppInterfaceController.testLocalModelDownloadHitTarget() }
             }
         case "local-model-lifecycle":
             return runSuite("local-model-lifecycle") {
@@ -19278,7 +20069,7 @@ private enum ParakeySelfTest {
             return runSuite("download-diagnostics", DownloadDiagnostics.testPrivacy)
         case "permissions-ui":
             return runSuite("permissions-ui") {
-                try MainActor.assumeIsolated { try SuperDictateControlPanelApp.testPermissionRecoveryUI() }
+                try MainActor.assumeIsolated { try AppInterfaceController.testPermissionRecoveryUI() }
             }
         case "managed-runtime":
             return runSuite("managed-runtime") {
@@ -19320,6 +20111,12 @@ private enum ParakeySelfTest {
         case "packaged-runtime":
             return runSuite("packaged-runtime") {
                 try asyncLocalModelTest { try await PackagedSpeechRuntime.testArchive() }
+            }
+        case "parakeet-reuse", "parakeet-v3-reuse", "parakeet-pauses":
+            let profile: SpeechModelProfile = arguments[1] == "parakeet-v3-reuse" ? .multilingualV3 : .parakeetUltra
+            let pauses = arguments[1] == "parakeet-pauses"
+            return runSuite(arguments[1]) {
+                try asyncLocalModelTest { try await testParakeetReuse(profile, pauses: pauses) }
             }
         case "local-model-smoke":
             return runSuite("local-model-smoke") {
@@ -19375,6 +20172,16 @@ private enum ParakeySelfTest {
             return runSuite("insertion-target", testInsertionTargetTracking)
         case "insertion-target-live":
             return runSuite("insertion-target-live", testLiveInsertionTargetProbe)
+        case "single-process":
+            return runSuite("single-process") { try MainActor.assumeIsolated { try ParakeyApp.testSingleProcessRuntime() } }
+        case "startup-transitions":
+            return runSuite("startup-transitions") { try MainActor.assumeIsolated { try ParakeyApp.testStartupTransitions() } }
+        case "migration-data":
+            return runSuite("migration-data", testMigrationData)
+        case "model-startup-controls":
+            return runSuite("model-startup-controls") {
+                try MainActor.assumeIsolated { try AppInterfaceController.testModelStartupControls() }
+            }
         case "all":
             return runSuite("all", testAll)
         default:
@@ -19555,10 +20362,16 @@ private enum ParakeySelfTest {
     }
 
     private static func testAll() throws {
+        try ArchitectureChecks.run()
+        try NativeSpeechChecks.run()
+        try MainActor.assumeIsolated { try ParakeyApp.testSingleProcessRuntime() }
+        try MainActor.assumeIsolated { try ParakeyApp.testStartupTransitions() }
+        try testMigrationData()
         try DownloadDiagnostics.testPrivacy()
         try MainActor.assumeIsolated { try LocalModelDownloads.testLifecycle() }
-        try MainActor.assumeIsolated { try SuperDictateControlPanelApp.testLocalModelDownloadHitTarget() }
-        try MainActor.assumeIsolated { try SuperDictateControlPanelApp.testPermissionRecoveryUI() }
+        try MainActor.assumeIsolated { try AppInterfaceController.testLocalModelDownloadHitTarget() }
+        try MainActor.assumeIsolated { try AppInterfaceController.testPermissionRecoveryUI() }
+        try MainActor.assumeIsolated { try AppInterfaceController.testModelStartupControls() }
         try testAgentInstanceLock()
         try testLocalSpeechStorage()
         try testHotkey()
@@ -19584,6 +20397,80 @@ private enum ParakeySelfTest {
         try testPrivateLogAppend()
         try testDiagnostics()
         try testInsertionTargetTracking()
+    }
+
+    private static func testMigrationData() throws {
+        let suite = "com.local.superdictate.migration-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SuperDictate-migration-\(UUID())")
+        let fresh = Settings(defaults: defaults)
+        try expect(fresh.beginFirstRunIfNeeded(), equals: true, "A clean installation must start setup")
+        fresh.hasActiveRunMarker = true
+        let interrupted = Settings(defaults: defaults)
+        try expect(interrupted.beginFirstRunIfNeeded(), equals: true, "An interrupted first run must resume despite its run marker")
+        try expect(interrupted.firstRunModelRequested, equals: false, "Model preparation must wait for user action")
+        interrupted.firstRunModelRequested = true
+        try expect(Settings(defaults: defaults).firstRunModelRequested, equals: true, "Model preparation consent must survive reopening")
+        interrupted.firstRunCompleted = true
+        try expect(Settings(defaults: defaults).beginFirstRunIfNeeded(), equals: false, "Completed setup must not reopen")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy: [String: Any] = [
+            "recent_transcript_history": ["Совместимая история", "Вторая запись"],
+            "recent_transcript_entries_v1": Data(#"[{"text":"Совместимая история","transcriptionDurationSeconds":0.25},{"text":"Вторая запись"}]"#.utf8),
+            "daily_dictation_usage_v1": Data(#"[{"day":"2026-10-24","dictationCount":2,"characterCount":32,"audioSeconds":7.5,"asrSeconds":0.4}]"#.utf8),
+            "transcript_corrections": Data(#"[{"source":"паракей","replacement":"SuperDictate"}]"#.utf8),
+            "speech_model_profile": "qwen_06",
+            "initial_speech_model_choice_required": true,
+            "dictation_paused": true,
+            "hotkey_keycode": 96,
+            "recording_hud_visual_style": "capsule",
+            "audio_file_transcription_output_directory_v1": "/tmp/previous-transcriptions",
+            "transcript_corrections_sync_file": "/tmp/previous.superdictate-corrections",
+            "ai_cleanup_enabled": true,
+            "mute_while_recording": true,
+            "preserved_future_setting": "keep",
+        ]
+        let plistURL = root.appendingPathComponent("com.local.superdictate.plist")
+        try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0).write(to: plistURL)
+        let restored = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), format: nil)
+        guard let restored = restored as? [String: Any] else { throw localSpeechError("The legacy preferences could not be restored") }
+        defaults.setPersistentDomain(restored, forName: suite)
+        let settings = Settings(defaults: defaults)
+        try expect(settings.beginFirstRunIfNeeded(), equals: false, "Existing users must open history without repeating setup")
+        _ = settings.normalizeSpeechModelProfileForCurrentBuild()
+        defaults.synchronize()
+        let reopened = Settings(defaults: UserDefaults(suiteName: suite)!)
+        try expect(reopened.recentTranscriptEntries, equals: [
+            TranscriptHistoryEntry(text: "Совместимая история", transcriptionDurationSeconds: 0.25),
+            TranscriptHistoryEntry(text: "Вторая запись"),
+        ], "Restoring preferences must preserve history order and metadata")
+        try expect(reopened.dailyDictationUsage, equals: [DailyDictationUsage(day: "2026-10-24",
+            dictationCount: 2, characterCount: 32, audioSeconds: 7.5, asrSeconds: 0.4)],
+            "Restoring preferences must preserve usage totals")
+        try expect(reopened.usageStatisticsEnabled, equals: false,
+            "Existing totals must not implicitly enable usage statistics")
+        try expect(reopened.transcriptCorrections, equals: [TranscriptCorrection(source: "паракей", replacement: "SuperDictate")],
+            "Restoring preferences must preserve corrections")
+        try expect(reopened.speechModelProfile, equals: AppDistribution.isAppStore ? .productionDefault : .qwenSmall,
+            "Only unsupported model choices may change between channels")
+        try expect(reopened.dictationPaused && reopened.hotkeyKeycode == 96
+            && reopened.recordingHUDVisualStyle == .capsule, equals: true,
+            "Restoring preferences must preserve pause, shortcut, and visual choices")
+        try expect(reopened.audioFileOutputBookmark == nil && reopened.correctionsSyncBookmark == nil, equals: true,
+            "Legacy file paths must not be treated as sandbox grants")
+        try expect(defaults.string(forKey: "preserved_future_setting"), equals: "keep",
+            "Normalizing the selected model must retain unrelated settings")
+        try expect(defaults.data(forKey: "recent_transcript_entries_v1"), equals: legacy["recent_transcript_entries_v1"] as? Data,
+            "Normalizing preferences must not rewrite the legacy history data")
+        let journal = root.appendingPathComponent("pending-legacy.sdaudio")
+        let audio = Data([0x53, 0x44, 0x41, 0x52, 1, 0, 0, 0, 0x80, 0x3e, 0, 0, 4, 0, 0, 0,
+                          0, 0, 0, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0x3e, 0xff, 0xff])
+        try audio.write(to: journal)
+        try expect(try PendingDictationRecovery.loadSamples(from: journal), equals: [Float(-0.125), 0, 0.125],
+            "Restoring an interrupted legacy recording must preserve complete samples")
+        try expect(try Data(contentsOf: journal), equals: audio, "Reading a recovery file must leave its source intact")
     }
 
     private static func testLocalSpeechStorage() throws {
@@ -19875,11 +20762,11 @@ private enum ParakeySelfTest {
                    equals: nil,
                    "valid enabled AI cleanup settings should be accepted")
         try expect(settingsWindowContentHeight(visibleScreenHeight: 900),
-                   equals: 760,
+                   equals: 440,
                    "settings should use the preferred height when it fits")
         try expect(settingsWindowContentHeight(visibleScreenHeight: 680),
-                   equals: 600,
-                   "settings should shrink on a shorter visible screen")
+                   equals: 440,
+                   "compact settings should stay fixed when the screen is tall enough")
 
         let settingsSuiteName = "com.local.superdictate.self-test.ai-cleanup.\(UUID().uuidString)"
         guard let settingsDefaults = UserDefaults(suiteName: settingsSuiteName) else {
@@ -20231,10 +21118,15 @@ private enum ParakeySelfTest {
         try testConfigurableEnterShortcut()
         try testFKeyAutoRepeatSuppressesWithoutAction()
         try testRightModifierReleaseWithLeftFlagStillSet()
-        try testRepeatedHistoryTriggerDebounce()
+        try testPhysicalModifierFlags()
         try testHistoryChordShowsOverlay()
+        try testHistoryChordDoesNotStartRecording()
         try testConfigurableHistoryShortcut()
         try testOptionCommandEnterChordStopsWithEnter()
+        try testCompletionModifierOrder()
+        try testShortcutOrderMatrix()
+        try testPendingToggleStartLifecycle()
+        try testShortcutConfigurationConflicts()
         try testEnterShortcutModeSelection()
         try testTogglePressFlipsOnceAndReleaseIsNoOp()
         try testToggleGatedPressDoesNotFlipToggleState()
@@ -20572,7 +21464,8 @@ private enum ParakeySelfTest {
             try expect(productionSpeechModelProfile(rawValue: profile.rawValue), equals: profile,
                        "selectable local model must survive preference reload")
         }
-        try expect(SpeechModelProfile.selectable.count, equals: 6, "six local model options")
+        try expect(SpeechModelProfile.selectable.count, equals: AppDistribution.isAppStore ? 4 : 7,
+                   "model options must match the distribution channel")
         try expect(LocalSpeechPaths.isInstalled(.multilingualV3), equals: true,
                    "Parakeet must not require the optional Python runtime")
         try expect(processedDictationText(rawTranscript: "test <unk>", corrections: [],
@@ -21023,61 +21916,7 @@ private enum ParakeySelfTest {
             "an out-of-range history page should clamp to the last page"
         )
 
-        let historyRowHitTargets = MainActor.assumeIsolated { () -> (delete: Bool, row: Bool, deleteAction: Bool, copyAction: Bool) in
-            let row = HistoryTranscriptItemView(
-                transcript: "test",
-                preview: "test",
-                transcriptionDurationSeconds: 0.1,
-                asrTiming: nil,
-                historyIndex: 0,
-                target: nil,
-                action: NSSelectorFromString("noop:"),
-                onDelete: { _ in }
-            )
-            row.frame = NSRect(x: 0, y: 0, width: 600, height: 56)
-            guard let deleteButton = row.subviews.compactMap({ $0 as? HistoryDeleteButton }).first else {
-                return (false, false, false, false)
-            }
-            deleteButton.frame = NSRect(x: 560, y: 14, width: 28, height: 28)
-            let deleteAction: Bool
-            if case .delete(0) = row.hitAction(atWindowPoint: NSPoint(x: 574, y: 28)) {
-                deleteAction = true
-            } else {
-                deleteAction = false
-            }
-            let copyAction: Bool
-            if case .copy("test") = row.hitAction(atWindowPoint: NSPoint(x: 200, y: 28)) {
-                copyAction = true
-            } else {
-                copyAction = false
-            }
-            return (
-                row.hitTest(NSPoint(x: 574, y: 28)) === row,
-                row.hitTest(NSPoint(x: 200, y: 28)) === row,
-                deleteAction,
-                copyAction
-            )
-        }
-        try expect(
-            historyRowHitTargets.delete,
-            equals: true,
-            "history rows should own delete-zone clicks"
-        )
-        try expect(
-            historyRowHitTargets.row,
-            equals: true,
-            "history rows should keep transcript clicks on the copy action"
-        )
-        try expect(
-            historyRowHitTargets.deleteAction,
-            equals: true,
-            "history delete zones should resolve to deletion"
-        )
-        try expect(
-            historyRowHitTargets.copyAction,
-            equals: true,
-            "history transcript bodies should resolve to clipboard copy"
-        )
+
         try expect(
             transcriptionDurationLabel(0.1234),
             equals: "0.123 s",
@@ -21134,6 +21973,7 @@ private enum ParakeySelfTest {
             audioDetachSeconds: 0.0001,
             journalFlushSeconds: 0.0015,
             audioFlattenSeconds: 0.0004,
+            audioStopSeconds: 0.045,
             transcribingUISeconds: 0.003,
             taskQueueSeconds: 0.004,
             releaseToASRSeconds: 0.010,
@@ -21151,6 +21991,7 @@ private enum ParakeySelfTest {
         try expect(
             metricLine.contains("hotkey_dispatch=0.5 ms")
                 && metricLine.contains("journal_flush=1.5 ms")
+                && metricLine.contains("audio_stop_during_asr=45.0 ms")
                 && metricLine.contains("fluid_processing=286.0 ms")
                 && metricLine.contains("release_to_paste=330.0 ms")
                 && metricLine.contains("paste=ok"),
@@ -21194,23 +22035,32 @@ private enum ParakeySelfTest {
                                            asrSeconds: 1.2,
                                            calendar: calendar)
 
-        let snapshot = lastSevenCompletedDictationUsage(stats,
+        let snapshot = recentDictationUsage(stats,
                                                          referenceDate: reference,
                                                          calendar: calendar)
         try expect(snapshot.days.count, equals: 7,
-                   "statistics should always contain seven completed calendar days")
-        try expect(snapshot.days.first?.usage.day, equals: "2026-07-11",
-                   "statistics should begin seven days before today")
-        try expect(snapshot.days.last?.usage.day, equals: "2026-07-17",
-                   "statistics should end yesterday")
-        try expect(snapshot.totalCharacters, equals: 400,
-                   "statistics should exclude both older data and today's dictations")
+                   "statistics should always contain seven calendar days")
+        try expect(snapshot.days.first?.usage.day, equals: "2026-07-12",
+                   "statistics should begin six days before today")
+        try expect(snapshot.days.last?.usage.day, equals: "2026-07-18",
+                   "statistics should include today")
+        try expect(snapshot.totalCharacters, equals: 1_200,
+                   "statistics should exclude older data and include today's dictations")
         try expect(snapshot.totalDictations, equals: 2,
                    "statistics should aggregate completed dictations")
-        try expect(snapshot.totalAudioSeconds, equals: 40,
+        try expect(snapshot.totalAudioSeconds, equals: 120,
                    "statistics should aggregate recorded audio duration")
-        try expect(snapshot.totalASRSeconds, equals: 1.25,
+        try expect(snapshot.totalASRSeconds, equals: 1.95,
                    "statistics should aggregate ASR duration")
+        let month = recentDictationUsage(stats, dayCount: 30, referenceDate: reference, calendar: calendar)
+        try expect(month.days.count, equals: 30, "The month view must include thirty calendar days")
+        try expect(month.totalCharacters, equals: 1_340, "The month view must include earlier days in its range")
+        var daylightCalendar = calendar
+        daylightCalendar.timeZone = TimeZone(identifier: "Europe/Berlin")!
+        let afterDaylightChange = daylightCalendar.date(from: DateComponents(year: 2026, month: 10, day: 26))!
+        let daylightWeek = recentDictationUsage([], referenceDate: afterDaylightChange, calendar: daylightCalendar)
+        try expect(daylightWeek.days.map(\.usage.day), equals: (20...26).map { "2026-10-\($0)" },
+            "A daylight saving transition must not duplicate or skip a calendar day")
 
         let log = """
         [23:59:58] 2.00 s audio → 0.20 s → 20 chars
@@ -21344,15 +22194,30 @@ private enum ParakeySelfTest {
             guard let geometry = NotchHUDGeometry.make(screenFrame: screen, topInset: height,
                                                        leftArea: left, rightArea: right),
                   geometry.cameraSize == NSSize(width: width, height: height),
+                  geometry.hasCameraCutout,
                   geometry.frame.midX == screen.midX,
                   geometry.frame.maxY == screen.maxY else {
                 throw SelfTestFailure.failed("Notch must follow the camera bounds in global screen coordinates")
             }
         }
         let screen = NSRect(x: 0, y: 0, width: 1920, height: 1080)
-        guard NotchHUDGeometry.make(screenFrame: screen, topInset: 0,
-                                     leftArea: nil, rightArea: nil) == nil else {
-            throw SelfTestFailure.failed("A display without a camera cutout must use the capsule")
+        guard let edge = NotchHUDGeometry.make(screenFrame: screen, topInset: 0,
+                                                   leftArea: nil, rightArea: nil),
+              edge.frame.midX == screen.midX,
+              edge.frame.maxY == screen.maxY,
+              edge.cameraSize == NSSize(width: 180, height: 24),
+              !edge.hasCameraCutout,
+              edge.capsuleTopInset == 0 else {
+            throw SelfTestFailure.failed("Waves on a display without a cutout must extend from its top edge")
+        }
+        let external = NSRect(x: -2560, y: 180, width: 2560, height: 1440)
+        let externalEdge = NotchHUDGeometry.topEdge(screenFrame: external)
+        guard externalEdge.frame.midX == external.midX,
+              externalEdge.frame.maxY == external.maxY,
+              externalEdge.capsuleTopInset == 0,
+              RecordingHUDVisualStyle.capsule.geometry(for: externalEdge) == nil,
+              RecordingHUDVisualStyle.notch.geometry(for: externalEdge) == externalEdge else {
+            throw SelfTestFailure.failed("Top waves must follow the selected display and preserve the classic capsule option")
         }
     }
 
@@ -22671,7 +23536,7 @@ private enum ParakeySelfTest {
         try testUpdateCheckState()
         try testDirectUpdateManifest()
         try testUpdateHelperScript()
-        try testDirectUpdateReplacement()
+        if AppDistribution.allowsSelfUpdates { try testDirectUpdateReplacement() }
         try testUpdateProgressState()
     }
 
@@ -23321,8 +24186,8 @@ private enum ParakeySelfTest {
         let targetVersion: String
         if let (installed, candidate) = releaseFixtures {
             try UpdateSigning.validateUpgrade(from: installed, to: candidate)
-            try SuperDictateUpdateInstaller.validateApp(at: installed, expectedVersion: "0.2.48")
-            targetVersion = "0.2.49"
+            try SuperDictateUpdateInstaller.validateApp(at: installed, expectedVersion: "0.2.49")
+            targetVersion = "0.2.50"
             try SuperDictateUpdateInstaller.validateApp(at: candidate, expectedVersion: targetVersion)
             try fileManager.copyItem(at: installed, to: currentApp)
             try fileManager.createDirectory(at: stagedApp.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -23571,7 +24436,148 @@ private enum ParakeySelfTest {
         )
     }
 
+    // Insert 2.5 s pauses at quiet boundaries, then add repeatable room noise.
+    // This exercises gap probes that a clean, continuous TTS sample misses.
+    private static func speechWithPauses(_ input: [Float], count: Int) throws -> [Float] {
+        let rate = Int(SAMPLE_RATE)
+        var result = [Float]()
+        var cursor = 0
+        while result.count < count {
+            var end = cursor + 6 * rate
+            while end + rate / 10 <= input.count,
+                  !input[end..<(end + rate / 10)].allSatisfy({ abs($0) < 0.001 }) {
+                end += rate / 50
+            }
+            guard end <= input.count else { throw localSpeechError("Speech fixture too short for pauses") }
+            result.append(contentsOf: input[cursor..<end])
+            result.append(contentsOf: repeatElement(Float(0), count: 5 * rate / 2))
+            cursor = end
+        }
+        result.removeLast(result.count - count)
+        var seed: UInt64 = 12023
+        for i in result.indices {
+            seed = seed &* 6364136223846793005 &+ 1
+            result[i] += (Float(seed >> 40) / 8388608 - 1) * 0.016
+        }
+        return result
+    }
+
+    // Explicit, local integration check. Uses installed weights and a synthetic
+    // Russian fixture only. Never opens the mic, changes the hotkey or inserts text.
+    private static func testParakeetReuse(_ profile: SpeechModelProfile, pauses: Bool) async throws {
+        if profile == .parakeetUltra {
+            guard NativeSpeechModels.isInstalled(profile) else {
+                throw localSpeechError("Install Parakeet Ultra before running the test")
+            }
+        } else {
+            guard speechModelCacheExists(for: profile) else { throw localSpeechError("Install v3 first") }
+        }
+        let audio = FileManager.default.temporaryDirectory
+            .appendingPathComponent("parakeet-\(UUID().uuidString).aiff")
+        defer { try? FileManager.default.removeItem(at: audio) }
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        let sentences = (1...(pauses ? 20 : 12)).map { number in
+            if pauses {
+                return "Проверка номер \(number). [[slnc \(650 + number % 5 * 220)]] " +
+                    "Сегодня утром мы обсуждали планы на неделю. [[slnc \(1000 + number % 3 * 400)]] " +
+                    "Я хочу записать пару мыслей и вернуться к ним чуть позже. [[slnc 950]]"
+            }
+            return "Предложение номер \(number). Проверяем, как работает распознавание речи на длинной записи. Сохраняем все слова."
+        }
+        say.arguments = ["-v", "Milena", "-o", audio.path, sentences.joined(separator: " ")]
+        try say.run()
+        say.waitUntilExit()
+        guard say.terminationStatus == 0 else { throw localSpeechError("Failed to generate Russian speech") }
+        let input = try AudioConverter().resampleAudioFile(audio)
+        let rate = Int(SAMPLE_RATE)
+        let duration = pauses ? 360 : 65
+        let samples: [Float]
+        if pauses {
+            let clip = try speechWithPauses(input, count: 180 * rate)
+            samples = clip + clip
+        } else {
+            samples = Array(input.prefix(duration * rate))
+        }
+        guard samples.count == duration * rate else { throw localSpeechError("Speech fixture too short") }
+        let worker = TranscriptionWorker()
+        try await worker.load(profile: profile)
+        _ = try await worker.warmUp()
+        let reuse = BatchWindowReuseContext(maximumEntries: DictationWindows.capacity)
+        let short = try await worker.transcribe(samples: Array(samples.prefix(5 * rate)),
+            requestedAt: ProcessInfo.processInfo.systemUptime, reuse: reuse)
+        guard !short.text.isEmpty, await reuse.statistics().entries == 0 else {
+            throw localSpeechError("Short dictation must bypass the cache")
+        }
+        for seconds in stride(from: DictationWindows.firstSeconds, to: duration, by: DictationWindows.stepSeconds) {
+            let count = seconds * rate
+            let snapshot = CapturedAudioSegments(segments: [Array(samples.prefix(count))], sampleCount: count)
+            let previous = await reuse.statistics()
+            guard await worker.prepareWindows(snapshot, language: nil, reuse: reuse) else {
+                throw localSpeechError("Speculative decode failed")
+            }
+            if !DictationWindows.canExtend(from: previous, to: await reuse.statistics()) { break }
+        }
+        let before = await reuse.statistics()
+        let cached = try await worker.transcribe(samples: samples,
+            requestedAt: ProcessInfo.processInfo.systemUptime, reuse: reuse)
+        let after = await reuse.statistics()
+        let plain = try await worker.transcribe(samples: samples, requestedAt: ProcessInfo.processInfo.systemUptime)
+        guard cached.text == plain.text, !cached.text.isEmpty,
+              after.hits > before.hits, after.misses > before.misses else {
+            throw localSpeechError("Window reuse changed the text or did not decode the new tail")
+        }
+        print("PARAKEET model=\(profile.rawValue) audio=\(duration)s cached=\(millisecondsLabel(cached.fluidCallSeconds)) full=\(millisecondsLabel(plain.fluidCallSeconds)) hits=\(after.hits - before.hits) misses=\(after.misses - before.misses) chars=\(plain.text.count) identical=true")
+        if pauses {
+            // Count inference calls, independent of CPU load and machine speed.
+            guard after.misses - before.misses <= 4, after.hits - before.hits >= 22 else {
+                throw localSpeechError("Dictation re-decoded too many windows after pauses")
+            }
+            let file = try await worker.transcribe(fileURL: audio,
+                requestedAt: ProcessInfo.processInfo.systemUptime, progressHandler: { _ in })
+            guard !file.text.isEmpty else { throw localSpeechError("File transcription returned no text") }
+        }
+        // Stop while a speculative pass is running. It must not outlive the
+        // final request or leave the worker busy for the next recording.
+        let other = BatchWindowReuseContext()
+        let snapshot = CapturedAudioSegments(segments: [Array(samples.prefix(42 * rate))], sampleCount: 42 * rate)
+        let prefetch = Task { await worker.prepareWindows(snapshot, language: nil, reuse: other) }
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while await other.statistics().misses == 0 {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw localSpeechError("Prefetch did not start") }
+            try await Task.sleep(for: .milliseconds(5))
+            try Task.checkCancellation()
+        }
+        let overlapping = try await worker.transcribe(samples: samples,
+            requestedAt: ProcessInfo.processInfo.systemUptime, reuse: other)
+        guard await prefetch.value, plain.text == overlapping.text else {
+            throw localSpeechError("Overlapping stop changed transcription")
+        }
+        await worker.unload()
+    }
+
     private static func testRecordingLifecycle() throws {
+        try expect(DictationReturn.containsInsertion(initial: "abc", current: "abc one", inserted: " one two"),
+                   equals: false, "The first Unicode event must not authorize Return")
+        try expect(DictationReturn.containsInsertion(initial: "тест", current: "тест готово 👋", inserted: " готово 👋"),
+                   equals: true, "Full Unicode input should authorize Return")
+        try expect(DictationReturn.containsInsertion(initial: "ok", current: "ok!!!", inserted: "ok"),
+                   equals: false, "An unrelated edit must not confirm text already present")
+        try expect(DictationReturn.containsInsertion(initial: "ok", current: "okok", inserted: "ok"),
+                   equals: true, "Repeated dictation should confirm a new occurrence")
+        try expect(DictationReturn.remaining(configuredMS: 120, elapsed: 0.18, verified: true),
+                   equals: 0, "A long confirmation must not incur another delay")
+        try expect(DictationReturn.remaining(configuredMS: 120, elapsed: 0, verified: false),
+                   equals: 0.3, "Unobservable fields need the compatibility interval")
+        try expect(DictationReturn.remaining(configuredMS: 500, elapsed: 0.25, verified: false),
+                   equals: 0.25, "Longer custom delays must still apply")
+        var accumulation = AudioSampleAccumulator()
+        accumulation.append([1, 2])
+        let first = accumulation.snapshot()
+        accumulation.append([3, 4])
+        try expect(first.flattened(), equals: [1, 2], "live snapshot must remain immutable")
+        try expect(accumulation.drain().flattened(), equals: [1, 2, 3, 4], "previews must not drain samples")
+        try expect(accumulation.snapshot().sampleCount, equals: 0, "new recording must start empty")
         try expect(
             recordingReleaseAction(capturedSampleCount: 3_999,
                                    sampleRate: 16_000,
@@ -24269,24 +25275,36 @@ private enum ParakeySelfTest {
         )
     }
 
-    private static func testRepeatedHistoryTriggerDebounce() throws {
-        var gate = RepeatedTriggerGate()
-        try expect(gate.accept(at: 10,
-                               minimumInterval: HISTORY_HOTKEY_DEBOUNCE_SECONDS),
-                   equals: true,
-                   "the first history trigger should be accepted")
-        try expect(gate.accept(at: 10.01,
-                               minimumInterval: HISTORY_HOTKEY_DEBOUNCE_SECONDS),
-                   equals: false,
-                   "an immediate duplicate history trigger should be ignored")
-        try expect(gate.accept(at: 10.249,
-                               minimumInterval: HISTORY_HOTKEY_DEBOUNCE_SECONDS),
-                   equals: false,
-                   "history trigger debounce should cover the full interval")
-        try expect(gate.accept(at: 10.25,
-                               minimumInterval: HISTORY_HOTKEY_DEBOUNCE_SECONDS),
-                   equals: true,
-                   "a deliberate later history trigger should be accepted")
+    private static func testPhysicalModifierFlags() throws {
+        let sides: [(CGKeyCode, UInt64, UInt64)] = [
+            (59, UInt64(NX_DEVICELCTLKEYMASK), UInt64(NX_DEVICERCTLKEYMASK)),
+            (62, UInt64(NX_DEVICERCTLKEYMASK), UInt64(NX_DEVICELCTLKEYMASK)),
+            (56, UInt64(NX_DEVICELSHIFTKEYMASK), UInt64(NX_DEVICERSHIFTKEYMASK)),
+            (60, UInt64(NX_DEVICERSHIFTKEYMASK), UInt64(NX_DEVICELSHIFTKEYMASK)),
+            (55, UInt64(NX_DEVICELCMDKEYMASK), UInt64(NX_DEVICERCMDKEYMASK)),
+            (54, UInt64(NX_DEVICERCMDKEYMASK), UInt64(NX_DEVICELCMDKEYMASK)),
+            (58, UInt64(NX_DEVICELALTKEYMASK), UInt64(NX_DEVICERALTKEYMASK)),
+            (61, UInt64(NX_DEVICERALTKEYMASK), UInt64(NX_DEVICELALTKEYMASK)),
+        ]
+        for (keycode, own, opposite) in sides {
+            let shortcut = hotkeyChoice(forKeycode: keycode)
+            let family = shortcut.modifierFlag!.rawValue
+            let down = event(.flagsChanged, keycode: keycode, flags: family | own | opposite)
+            let up = event(.flagsChanged, keycode: keycode, flags: family | opposite)
+            var state = HotkeyShortcutState()
+            try expect(state.consume(up, shortcut: shortcut), equals: .pass,
+                       "a release received after a listener reset must not become a press of \(shortcut.name)")
+            try expect(state.consume(down, shortcut: shortcut).edge, equals: .press,
+                       "physical side flags must identify a new modifier press")
+            try expect(state.consume(down, shortcut: shortcut).edge, equals: .suppress,
+                       "duplicate physical modifier-down events must not become releases")
+            try expect(state.consume(up, shortcut: shortcut).edge, equals: .release,
+                       "physical release must be recognized while the opposite side remains held")
+            try expect(state.isEngaged || state.isPrimaryKeyDown, equals: false,
+                       "physical release must clear modifier state")
+            try expect(hotkeyRecordingDecision(for: up), equals: .ignore,
+                       "the shortcut recorder must not capture a modifier release as a new shortcut")
+        }
     }
 
     private static func testHistoryChordShowsOverlay() throws {
@@ -24431,8 +25449,8 @@ private enum ParakeySelfTest {
                                     hotkey: rightCommand,
                                     triggerMode: .toggle,
                                     isRecording: false),
-            equals: HotkeyTransitionResult(suppress: true, actions: [.press]),
-            "right command alone should still start toggle dictation"
+            equals: .suppressOnly,
+            "a shared Command prefix must leave room for the history chord"
         )
         try expect(
             commandFirst.transition(for: event(.flagsChanged,
@@ -24440,9 +25458,9 @@ private enum ParakeySelfTest {
                                                flags: commandShift),
                                     hotkey: rightCommand,
                                     triggerMode: .toggle,
-                                    isRecording: true),
+                                    isRecording: false),
             equals: HotkeyTransitionResult(suppress: false, actions: [.showHistory]),
-            "history chord should show history without canceling dictation or stealing Shift"
+            "history chord should show history without starting dictation or stealing Shift"
         )
         try expect(
             commandFirst.transition(for: event(.flagsChanged,
@@ -24450,9 +25468,9 @@ private enum ParakeySelfTest {
                                                flags: CGEventFlags.maskShift.rawValue),
                                     hotkey: rightCommand,
                                     triggerMode: .toggle,
-                                    isRecording: true),
+                                    isRecording: false),
             equals: .pass,
-            "history chord should pass the paired right command release while recording"
+            "history chord should pass the paired right command release without starting recording"
         )
         try expect(
             commandFirst.transition(for: event(.flagsChanged,
@@ -24460,7 +25478,7 @@ private enum ParakeySelfTest {
                                                flags: 0),
                                     hotkey: rightCommand,
                                     triggerMode: .toggle,
-                                    isRecording: true),
+                                    isRecording: false),
             equals: .pass,
             "history chord should pass the paired right shift release"
         )
@@ -24470,10 +25488,50 @@ private enum ParakeySelfTest {
                                                flags: CGEventFlags.maskCommand.rawValue),
                                     hotkey: rightCommand,
                                     triggerMode: .toggle,
-                                    isRecording: true),
-            equals: HotkeyTransitionResult(suppress: true, actions: [.release]),
-            "right command after the history chord should still stop active dictation"
+                                    isRecording: false),
+            equals: .suppressOnly,
+            "right command after history should leave room for another chord"
         )
+        try expect(
+            commandFirst.transition(for: event(.flagsChanged, keycode: RIGHT_COMMAND_KEYCODE),
+                                    hotkey: rightCommand, triggerMode: .toggle, isRecording: false),
+            equals: HotkeyTransitionResult(suppress: true, actions: [.press]),
+            "a standalone right Command tap after history must start dictation once"
+        )
+    }
+
+    private static func testHistoryChordDoesNotStartRecording() throws {
+        let command = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE)
+        let cmd = CGEventFlags.maskCommand.rawValue
+        let shift = CGEventFlags.maskShift.rawValue
+        for shiftKey: CGKeyCode in [56, RIGHT_SHIFT_KEYCODE] {
+            for commandFirst in [false, true] {
+                for commandReleasedFirst in [false, true] {
+                    for busy in [false, true] {
+                        var state = HotkeyTransitionState()
+                        var actions: [HotkeyTransitionAction] = []
+                        let downs = [
+                            event(.flagsChanged, keycode: commandFirst ? command.keycode : shiftKey,
+                                  flags: commandFirst ? cmd : shift),
+                            event(.flagsChanged, keycode: commandFirst ? shiftKey : command.keycode,
+                                  flags: cmd | shift),
+                        ]
+                        let ups = commandReleasedFirst
+                            ? [event(.flagsChanged, keycode: command.keycode, flags: shift),
+                               event(.flagsChanged, keycode: shiftKey)]
+                            : [event(.flagsChanged, keycode: shiftKey, flags: cmd),
+                               event(.flagsChanged, keycode: command.keycode)]
+                        for item in downs + ups {
+                            actions += state.transition(for: item, hotkey: command,
+                                                        triggerMode: .toggle, isRecording: false,
+                                                        canStartRecording: !busy).actions
+                        }
+                        try expect(actions, equals: [.showHistory],
+                                   "history must never start dictation or play busy feedback in either modifier order")
+                    }
+                }
+            }
+        }
     }
 
     private static func testConfigurableHistoryShortcut() throws {
@@ -24552,6 +25610,324 @@ private enum ParakeySelfTest {
             "enter chord should pass the paired right Option release"
         )
 
+    }
+
+    private static func testCompletionModifierOrder() throws {
+        let command = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE)
+        let cmd = CGEventFlags.maskCommand.rawValue
+        let opt = CGEventFlags.maskAlternate.rawValue
+        for optionKey: CGKeyCode in [58, RIGHT_OPTION_KEYCODE] {
+            for commandFirst in [false, true] {
+                for optionReleasedFirst in [false, true] {
+                    var state = HotkeyTransitionState()
+                    _ = state.transition(for: event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                                         hotkey: command, triggerMode: .toggle, isRecording: false)
+                    _ = state.transition(for: event(.flagsChanged, keycode: command.keycode),
+                                         hotkey: command, triggerMode: .toggle, isRecording: true)
+                    let first = event(.flagsChanged, keycode: commandFirst ? command.keycode : optionKey,
+                                      flags: commandFirst ? cmd : opt)
+                    let second = event(.flagsChanged, keycode: commandFirst ? optionKey : command.keycode,
+                                       flags: cmd | opt)
+                    try expect(state.transition(for: first, hotkey: command, triggerMode: .toggle,
+                                                isRecording: true, canStartRecording: false).actions,
+                               equals: [], "the first modifier must not finish before the chord can form")
+                    try expect(state.transition(for: second, hotkey: command, triggerMode: .toggle,
+                                                isRecording: true, canStartRecording: false).actions,
+                               equals: [.releaseAlternate], "both modifier orders must choose alternate completion")
+                    let releases = optionReleasedFirst
+                        ? [event(.flagsChanged, keycode: optionKey, flags: cmd), event(.flagsChanged, keycode: command.keycode)]
+                        : [event(.flagsChanged, keycode: command.keycode, flags: opt), event(.flagsChanged, keycode: optionKey)]
+                    for release in releases {
+                        try expect(state.transition(for: release, hotkey: command, triggerMode: .toggle,
+                                                    isRecording: false, canStartRecording: false).actions,
+                                   equals: [], "releasing a completed chord must not finish or start again")
+                    }
+                    try expect(state.transition(for: event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                                                hotkey: command, triggerMode: .toggle, isRecording: false).actions,
+                               equals: [], "a shared history prefix must wait for chord resolution")
+                    try expect(state.transition(for: event(.flagsChanged, keycode: command.keycode),
+                                                hotkey: command, triggerMode: .toggle, isRecording: false).actions,
+                               equals: [.press], "the next recording must start on the standalone tap release")
+                }
+            }
+        }
+        var plain = HotkeyTransitionState()
+        try expect(plain.transition(for: event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                                    hotkey: command, triggerMode: .toggle, isRecording: true,
+                                    canStartRecording: false).actions,
+                   equals: [], "plain Command must leave room for a completion chord")
+        try expect(plain.transition(for: event(.flagsChanged, keycode: command.keycode),
+                                    hotkey: command, triggerMode: .toggle, isRecording: true,
+                                    canStartRecording: false).actions,
+                   equals: [.release], "plain Command must finish exactly when released")
+        var history = HotkeyTransitionState()
+        _ = history.transition(for: event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                               hotkey: command, triggerMode: .toggle, isRecording: true, canStartRecording: false)
+        try expect(history.transition(for: event(.flagsChanged, keycode: RIGHT_SHIFT_KEYCODE,
+                                                  flags: cmd | CGEventFlags.maskShift.rawValue),
+                                      hotkey: command, triggerMode: .toggle, isRecording: true).actions,
+                   equals: [.showHistory], "Command-first history must not finish a recording")
+        _ = history.transition(for: event(.flagsChanged, keycode: command.keycode, flags: CGEventFlags.maskShift.rawValue),
+                               hotkey: command, triggerMode: .toggle, isRecording: true)
+        try expect(history.transition(for: event(.flagsChanged, keycode: RIGHT_SHIFT_KEYCODE),
+                                      hotkey: command, triggerMode: .toggle, isRecording: true).actions,
+                   equals: [], "history must cancel the pending standard finish")
+        var canceled = HotkeyTransitionState()
+        _ = canceled.transition(for: event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                                hotkey: command, triggerMode: .toggle, isRecording: true)
+        try expect(canceled.transition(for: event(.keyDown, keycode: ESCAPE_KEYCODE), hotkey: command,
+                                       triggerMode: .toggle, isRecording: true).actions,
+                   equals: [.cancel], "Escape must cancel a pending completion")
+        try expect(canceled.transition(for: event(.flagsChanged, keycode: command.keycode), hotkey: command,
+                                       triggerMode: .toggle, isRecording: false).actions,
+                   equals: [], "a canceled completion must not fire on Command release")
+    }
+
+    private static func testShortcutOrderMatrix() throws {
+        func orders(_ keys: [HotkeyChoice]) -> [[HotkeyChoice]] {
+            guard !keys.isEmpty else { return [[]] }
+            return keys.indices.flatMap { index in
+                var rest = keys
+                let key = rest.remove(at: index)
+                return orders(rest).map { [key]+$0 }
+            }
+        }
+        func snapshots(_ keys: [HotkeyChoice], down: Bool, flags: inout CGEventFlags) -> [HotkeyEventSnapshot] {
+            keys.map { key in
+                if let flag = key.modifierFlag {
+                    if down { flags.insert(flag) } else { flags.remove(flag) }
+                }
+                return event(key.isModifier ? .flagsChanged : (down ? .keyDown : .keyUp),
+                             keycode: key.keycode, flags: flags.rawValue)
+            }
+        }
+        let modifiers = [62, 61, 60, 54, 63].map { hotkeyChoice(forKeycode: CGKeyCode($0)) }
+        let primaries = (0...255).compactMap { recordableHotkeyChoice(forKeycode: CGKeyCode($0)) }
+        var gestures = 0
+        for primary in primaries {
+            let available = modifiers.filter { $0.modifierFlag != primary.modifierFlag }
+            for mask in 0..<(1 << available.count) {
+                let required = available.indices.filter { mask & (1 << $0) != 0 }.map { available[$0] }
+                let flags = required.reduce(into: CGEventFlags()) { $0.formUnion($1.modifierFlag ?? []) }
+                let shortcut = hotkeyChoice(forKeycode: primary.keycode, modifiers: flags)
+                let keys = required+[primary]
+                let downs = primary.isModifier ? orders(keys) : orders(required).map { $0+[primary] }
+                let releases = orders(keys)
+                let cases = downs.map { ($0, Array($0.reversed())) } + releases.map { (keys, $0) }
+                for (down, up) in cases {
+                    var state = HotkeyShortcutState()
+                    var currentFlags = CGEventFlags()
+                    let events = snapshots(down, down: true, flags: &currentFlags)
+                        + snapshots(up, down: false, flags: &currentFlags)
+                    var pressed = 0
+                    var released = 0
+                    for item in events {
+                        let result = state.consume(item, shortcut: shortcut)
+                        if result.edge == .press { pressed += 1 }
+                        if result.edge == .release { released += 1 }
+                    }
+                    try expect(pressed, equals: 1, "modifier order must activate \(shortcut.name) once")
+                    try expect(released, equals: 1, "release order must release \(shortcut.name) once")
+                    try expect(state.isPrimaryKeyDown || state.isEngaged, equals: false, "released shortcut must clear its state")
+                    gestures += 1
+                }
+            }
+            for extras in [Array(available.prefix(1)), Array(available.prefix(2))] {
+                let flags = extras.reduce(into: CGEventFlags()) { $0.formUnion($1.modifierFlag ?? []) }
+                let alternate = hotkeyChoice(forKeycode: primary.keycode, modifiers: flags)
+                let keys = extras+[primary]
+                for down in orders(keys) where primary.isModifier || down.first == primary || down.last == primary {
+                    for up in [keys, Array(keys.reversed())] {
+                        var state = HotkeyTransitionState()
+                        var currentFlags = CGEventFlags()
+                        let events = snapshots(down, down: true, flags: &currentFlags)
+                            + snapshots(up, down: false, flags: &currentFlags)
+                        var recording = true
+                        var actions: [HotkeyTransitionAction] = []
+                        for item in events {
+                            let result = state.transition(for: item, hotkey: primary, enterHotkey: alternate,
+                                                          historyHotkey: hotkeyChoice(forKeycode: primary.keycode == 80 ? 79 : 80), triggerMode: .toggle,
+                                                          isRecording: recording, canStartRecording: !recording)
+                            actions += result.actions
+                            if result.actions.contains(.releaseAlternate) || result.actions.contains(.release) { recording = false }
+                        }
+                        try expect(actions, equals: [.releaseAlternate], "shared-key completion order must work for \(alternate.name)")
+                        gestures += 1
+                    }
+                }
+                for required in [[], Array(available.filter { !extras.contains($0) }.prefix(1))] {
+                    let baseFlags = required.reduce(into: CGEventFlags()) { $0.formUnion($1.modifierFlag ?? []) }
+                    let base = hotkeyChoice(forKeycode: primary.keycode, modifiers: baseFlags)
+                    let history = hotkeyChoice(forKeycode: primary.keycode, modifiers: baseFlags.union(flags))
+                    let keys = required + extras + [primary]
+                    for down in orders(keys) {
+                        let primaryIndex = down.firstIndex(of: primary)!
+                        guard primary.isModifier || required.allSatisfy({ down.firstIndex(of: $0)! < primaryIndex }) else { continue }
+                        guard primary.isModifier || extras.allSatisfy({ down.firstIndex(of: $0)! < primaryIndex })
+                            || extras.allSatisfy({ down.firstIndex(of: $0)! > primaryIndex }) else { continue }
+                        for up in orders(keys) {
+                            for (recording, canStart) in [(false, true), (false, false), (true, false)] {
+                                var state = HotkeyTransitionState()
+                                var currentFlags = CGEventFlags()
+                                var actions: [HotkeyTransitionAction] = []
+                                let items = snapshots(down, down: true, flags: &currentFlags)
+                                    + snapshots(up, down: false, flags: &currentFlags)
+                                for item in items {
+                                    actions += state.transition(for: item, hotkey: base,
+                                                                alternateCompletionEnabled: false,
+                                                                historyHotkey: history, triggerMode: .toggle,
+                                                                isRecording: recording, canStartRecording: canStart).actions
+                                }
+                                try expect(actions, equals: [.showHistory],
+                                           "shared-key history must preserve state for \(base.name) / \(history.name), down=\(down.map(\.keycode)), up=\(up.map(\.keycode)), recording=\(recording), canStart=\(canStart)")
+                                gestures += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let command = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE)
+        let cmd = CGEventFlags.maskCommand.rawValue
+        let opt = CGEventFlags.maskAlternate.rawValue
+        var queued = HotkeyTransitionState()
+        var queuedActions: [HotkeyTransitionAction] = []
+        for item in [event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                     event(.flagsChanged, keycode: command.keycode),
+                     event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                     event(.flagsChanged, keycode: RIGHT_OPTION_KEYCODE, flags: cmd | opt),
+                     event(.flagsChanged, keycode: command.keycode, flags: opt),
+                     event(.flagsChanged, keycode: RIGHT_OPTION_KEYCODE)] {
+            queuedActions += queued.transition(for: item, hotkey: command, triggerMode: .toggle,
+                                               isRecording: false).actions
+        }
+        try expect(queuedActions, equals: [.press, .releaseAlternate], "completion must not depend on queued MainActor callbacks")
+        for useHistory in [false, true] {
+            var held = HotkeyTransitionState()
+            let extra = useHistory ? CGEventFlags.maskShift.rawValue : opt
+            let extraKey = useHistory ? RIGHT_SHIFT_KEYCODE : RIGHT_OPTION_KEYCODE
+            var recording = false
+            var actions: [HotkeyTransitionAction] = []
+            for item in [event(.flagsChanged, keycode: command.keycode, flags: cmd),
+                         event(.flagsChanged, keycode: extraKey, flags: cmd | extra),
+                         event(.flagsChanged, keycode: command.keycode, flags: extra),
+                         event(.flagsChanged, keycode: extraKey)] {
+                let result = held.transition(for: item, hotkey: command, triggerMode: .hold, isRecording: recording)
+                actions += result.actions
+                if result.actions.contains(.press) { recording = true }
+                if result.actions.contains(.release) || result.actions.contains(.releaseAlternate) { recording = false }
+            }
+            try expect(actions, equals: useHistory ? [.press, .showHistory, .release] : [.press, .releaseAlternate],
+                       "hold-mode chords must preserve physical release without duplicate finishes")
+        }
+        let f5 = hotkeyChoice(forKeycode: 96)
+        let optionF5 = hotkeyChoice(forKeycode: 96, modifiers: .maskAlternate)
+        try expect(hotkeyPrefixesConflict(f5, optionF5, allowFirstPrefix: true), equals: false, "a supported primary prefix must remain configurable")
+        try expect(hotkeyPrefixesConflict(optionF5, f5, allowFirstPrefix: true), equals: true, "a finish prefix must not preempt a larger primary shortcut")
+        try expect(hotkeyPrefixesConflict(f5, optionF5, allowFirstPrefix: false), equals: true, "finish and history must not preempt each other")
+        var ordinary = HotkeyShortcutState()
+        let commandK = hotkeyChoice(forKeycode: 40, modifiers: .maskCommand)
+        _ = ordinary.consume(event(.keyDown, keycode: 40), shortcut: commandK)
+        try expect(ordinary.consume(event(.flagsChanged, keycode: RIGHT_COMMAND_KEYCODE, flags: CGEventFlags.maskCommand.rawValue),
+                                    shortcut: commandK).edge, equals: .pass,
+                   "a letter already typed into another app must not become a shortcut retroactively")
+        print("SHORTCUT_ORDER_MATRIX keys=\(primaries.count) gestures=\(gestures) modifier_orders=true shared_key_completions=true shared_key_history=true conflicts_checked=true")
+    }
+
+    private static func testPendingToggleStartLifecycle() throws {
+        let command = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE)
+        let cmd = CGEventFlags.maskCommand.rawValue
+        let down = event(.flagsChanged, keycode: command.keycode, flags: cmd)
+        let up = event(.flagsChanged, keycode: command.keycode)
+        for busy in [false, true] {
+            var state = HotkeyTransitionState()
+            try expect(state.transition(for: down, hotkey: command, triggerMode: .toggle,
+                                        isRecording: false, canStartRecording: !busy).actions,
+                       equals: [], "a pending start must not record or reject before the chord resolves")
+            try expect(state.transition(for: up, hotkey: command, triggerMode: .toggle,
+                                        isRecording: false, canStartRecording: !busy).actions,
+                       equals: busy ? [.rejectedBusyPress] : [.press], "a standalone tap must resolve once on release")
+            try expect(state.transition(for: up, hotkey: command, triggerMode: .toggle,
+                                        isRecording: !busy, canStartRecording: !busy).actions,
+                       equals: [], "duplicate releases must not replay the pending action")
+        }
+        for interruption in [event(.keyDown, keycode: 8, flags: cmd),
+                             event(.flagsChanged, keycode: RIGHT_OPTION_KEYCODE,
+                                   flags: cmd | CGEventFlags.maskAlternate.rawValue),
+                             event(.keyDown, keycode: ESCAPE_KEYCODE)] {
+            var state = HotkeyTransitionState()
+            _ = state.transition(for: down, hotkey: command, triggerMode: .toggle, isRecording: false)
+            try expect(state.transition(for: interruption, hotkey: command, triggerMode: .toggle,
+                                        isRecording: false).actions,
+                       equals: [], "using a pending prefix for another chord must not start dictation")
+            try expect(state.transition(for: up, hotkey: command, triggerMode: .toggle,
+                                        isRecording: false).actions,
+                       equals: [], "an interrupted prefix must not start when released")
+        }
+        for resetAll in [false, true] {
+            var state = HotkeyTransitionState()
+            _ = state.transition(for: down, hotkey: command, triggerMode: .toggle, isRecording: false)
+            if resetAll { state.resetAll() } else { state.resetToggleState() }
+            try expect(state.transition(for: up, hotkey: command, triggerMode: .toggle,
+                                        isRecording: false).actions,
+                       equals: [], "reset must discard the pending start")
+        }
+        var unshared = HotkeyTransitionState()
+        try expect(unshared.transition(for: down, hotkey: command,
+                                       historyHotkey: hotkeyChoice(forKeycode: 80),
+                                       triggerMode: .toggle, isRecording: false).actions,
+                   equals: [.press], "a shortcut without a shared history prefix must still start on press")
+    }
+
+    private static func testShortcutConfigurationConflicts() throws {
+        let command = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE)
+        let optionCommand = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE, modifiers: .maskAlternate)
+        let commandOption = hotkeyChoice(forKeycode: RIGHT_OPTION_KEYCODE, modifiers: .maskCommand)
+        let history = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE, modifiers: .maskShift)
+        let issue: (HotkeyChoice, HotkeyChoice, HotkeyChoice, Bool) -> HotkeyConfigurationIssue? = {
+            hotkeyConfigurationIssue(dictation: $0, completion: $1, completionEnabled: $3, history: $2)
+        }
+        try expect(issue(command, optionCommand, history, true), equals: nil,
+                   "default shared-key shortcuts must remain valid")
+        try expect(hotkeyConfigurationIssue(dictation: command, completion: optionCommand,
+                                            completionEnabled: true, history: history, triggerMode: .hold),
+                   equals: .historyPrefixInHold,
+                   "hold mode must not offer history shortcuts that necessarily start recording first")
+        try expect(hotkeyConfigurationIssue(dictation: command, completion: optionCommand,
+                                            completionEnabled: true, history: hotkeyChoice(forKeycode: 80), triggerMode: .hold),
+                   equals: nil, "hold mode must remain available with an independent history key")
+        try expect(issue(command, optionCommand, commandOption, true), equals: .duplicate,
+                   "the same physical modifier chord must not be assigned to two actions through different primary keys")
+        try expect(issue(command, optionCommand, commandOption, false), equals: .prefix,
+                   "disabling completion must not hide a cross-key prefix conflict with history")
+        try expect(issue(command, command, history, false), equals: nil,
+                   "a disabled completion shortcut must not reserve a key")
+        let left = hotkeyChoice(forKeycode: LEFT_COMMAND_KEYCODE, modifiers: .maskAlternate)
+        try expect(hotkeysConflict(left, optionCommand), equals: false,
+                   "left and right primary modifiers must remain distinct")
+        let optionShiftCommand = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE,
+                                              modifiers: [.maskAlternate, .maskShift])
+        let optionShift = hotkeyChoice(forKeycode: RIGHT_SHIFT_KEYCODE, modifiers: .maskAlternate)
+        try expect(hotkeyPrefixesConflict(optionShift, optionShiftCommand, allowFirstPrefix: true),
+                   equals: true, "multi-modifier prefixes across primary keys must be rejected")
+        try expect(hotkeyPrefixesConflict(optionCommand,
+                                          hotkeyChoice(forKeycode: 40, modifiers: [.maskCommand, .maskAlternate]),
+                                          allowFirstPrefix: true),
+                   equals: true, "a modifier chord must not preempt a regular-key shortcut")
+        let flags: [CGEventFlags] = [.maskControl, .maskAlternate, .maskShift, .maskCommand, .maskSecondaryFn]
+        for first in MODIFIER_HOTKEY_CHOICES {
+            for second in MODIFIER_HOTKEY_CHOICES where first.modifierFlag != second.modifierFlag {
+                let mandatory = first.modifierFlag!.union(second.modifierFlag!)
+                for mask in 0..<(1 << flags.count) {
+                    let chordFlags = flags.indices.filter { mask & (1 << $0) != 0 }
+                        .reduce(into: mandatory) { $0.formUnion(flags[$1]) }
+                    let firstForm = hotkeyChoice(forKeycode: first.keycode, modifiers: chordFlags)
+                    let secondForm = hotkeyChoice(forKeycode: second.keycode, modifiers: chordFlags)
+                    try expect(hotkeysConflict(firstForm, secondForm), equals: true,
+                               "equivalent physical modifier chords must conflict for every primary-key representation")
+                }
+            }
+        }
     }
 
     private static func testEnterShortcutModeSelection() throws {
@@ -24680,13 +26056,16 @@ private enum ParakeySelfTest {
         ]
         var actions: [HotkeyTransitionAction] = []
         // Event-tap callbacks can precede execution of the queued MainActor actions.
-        for item in events {
+        for item in [events[0], event(.flagsChanged, keycode: key.keycode)] + events {
             actions += state.transition(for: item, hotkey: key, triggerMode: .toggle, isRecording: false).actions
         }
         try expect(actions, equals: [.press, .showHistory], "history must preserve the queued recording action")
         let stop = state.transition(for: events[0], hotkey: key, triggerMode: .toggle,
                                     isRecording: true, canStartRecording: false)
-        try expect(stop.actions, equals: [.release], "Command must stop recording after queued history actions")
+        try expect(stop.actions, equals: [], "Command must allow a chord after queued history actions")
+        let released = state.transition(for: event(.flagsChanged, keycode: RIGHT_COMMAND_KEYCODE), hotkey: key,
+                                        triggerMode: .toggle, isRecording: true, canStartRecording: false)
+        try expect(released.actions, equals: [.release], "releasing Command must finish after queued history actions")
     }
 
     private static func testFailedStartCanRetryOnNextPress() throws {
@@ -24790,6 +26169,7 @@ private enum ControlPanelShortcutKind: Int {
 
 private struct ControlPanelSettingsDraft: Equatable {
     var speechModelProfile: SpeechModelProfile
+    var recognizeWhileRecording: Bool
     var triggerMode: TriggerMode
     var dictationHotkey: HotkeyChoice
     var alternateCompletionHotkey: HotkeyChoice
@@ -24802,6 +26182,7 @@ private struct ControlPanelSettingsDraft: Equatable {
     var aiCleanupModel: String
     var inputDevicePreference: String
     var audioFileTranscriptionOutputDirectory: String
+    var audioFileOutputBookmark: Data?
     var removeFinalPeriod: Bool
     var visualStyle: RecordingHUDVisualStyle
     var notchPalette: NotchGlowPalette
@@ -24810,9 +26191,11 @@ private struct ControlPanelSettingsDraft: Equatable {
     var backgroundStyle: RecordingHUDBackgroundStyle
     var hudSize: RecordingHUDSize
     var showInMenuBar: Bool
+    var usageStatisticsEnabled: Bool
 
     init(settings: Settings) {
         speechModelProfile = settings.speechModelProfile
+        recognizeWhileRecording = settings.recognizeWhileRecording
         triggerMode = settings.triggerMode
         dictationHotkey = settings.configuredHotkey
         alternateCompletionHotkey = settings.configuredEnterHotkey
@@ -24826,6 +26209,7 @@ private struct ControlPanelSettingsDraft: Equatable {
         let savedInput = settings.inputDevice
         inputDevicePreference = audioInputDevice(matching: savedInput)?.uid ?? savedInput
         audioFileTranscriptionOutputDirectory = settings.audioFileTranscriptionOutputDirectory
+        audioFileOutputBookmark = settings.audioFileOutputBookmark
         removeFinalPeriod = settings.removeFinalPeriod
         visualStyle = settings.recordingHUDVisualStyle
         notchPalette = settings.notchGlowPalette
@@ -24834,22 +26218,77 @@ private struct ControlPanelSettingsDraft: Equatable {
         backgroundStyle = settings.recordingHUDBackgroundStyle
         hudSize = settings.recordingHUDSize
         showInMenuBar = settings.showInMenuBar
+        usageStatisticsEnabled = settings.usageStatisticsEnabled
     }
 }
 
 private func hotkeysConflict(_ lhs: HotkeyChoice, _ rhs: HotkeyChoice) -> Bool {
-    lhs.keycode == rhs.keycode && lhs.requiredModifiers == rhs.requiredModifiers
+    if lhs.keycode == rhs.keycode { return lhs.requiredModifiers == rhs.requiredModifiers }
+    guard let lhsFlag = lhs.modifierFlag, let rhsFlag = rhs.modifierFlag,
+          lhsFlag != rhsFlag else { return false }
+    return lhs.requiredModifiers.union(lhsFlag) == rhs.requiredModifiers.union(rhsFlag)
+}
+
+private enum HotkeyConfigurationIssue: Equatable {
+    case duplicate
+    case prefix
+    case historyPrefixInHold
+}
+
+private func hotkeyConfigurationMessage(_ issue: HotkeyConfigurationIssue,
+                                       language: InterfaceLanguage) -> String {
+    switch issue {
+    case .duplicate:
+        return localizedText("Сочетания для диктовки, завершения и истории должны отличаться.",
+                             "Dictation, finish, and history shortcuts must be different.", language: language)
+    case .prefix:
+        return localizedText("Одна активная комбинация не должна быть частью другой.",
+                             "One active shortcut cannot be a prefix of another.", language: language)
+    case .historyPrefixInHold:
+        return localizedText("В режиме удержания выберите для истории другую основную клавишу, чтобы она не запускала запись.",
+                             "In hold mode, choose a different primary key for history so opening it does not start recording.", language: language)
+    }
+}
+
+private func hotkeyConfigurationIssue(dictation: HotkeyChoice,
+                                      completion: HotkeyChoice,
+                                      completionEnabled: Bool,
+                                      history: HotkeyChoice,
+                                      triggerMode: TriggerMode = .toggle) -> HotkeyConfigurationIssue? {
+    let shortcuts = completionEnabled ? [dictation, completion, history] : [dictation, history]
+    var hasPrefixConflict = false
+    for firstIndex in shortcuts.indices {
+        for secondIndex in shortcuts.indices where secondIndex > firstIndex {
+            let first = shortcuts[firstIndex]
+            let second = shortcuts[secondIndex]
+            if hotkeysConflict(first, second) { return .duplicate }
+            if hotkeyPrefixesConflict(first, second, allowFirstPrefix: firstIndex == 0) { hasPrefixConflict = true }
+        }
+    }
+    if hasPrefixConflict { return .prefix }
+    if triggerMode == .hold, hotkeyIsSameKeyPrefix(dictation, of: history) { return .historyPrefixInHold }
+    return nil
+}
+
+private func hotkeyPrefixesConflict(_ first: HotkeyChoice, _ second: HotkeyChoice, allowFirstPrefix: Bool) -> Bool {
+    hotkeyIsModifierPrefix(first, of: second) || hotkeyIsModifierPrefix(second, of: first)
+        || hotkeyIsSameKeyPrefix(second, of: first)
+        || (!allowFirstPrefix && hotkeyIsSameKeyPrefix(first, of: second))
+}
+
+private func hotkeyIsSameKeyPrefix(_ prefix: HotkeyChoice, of shortcut: HotkeyChoice) -> Bool {
+    prefix.keycode == shortcut.keycode && prefix.requiredModifiers != shortcut.requiredModifiers
+        && prefix.requiredModifiers.isSubset(of: shortcut.requiredModifiers)
 }
 
 private func hotkeyIsModifierPrefix(_ prefix: HotkeyChoice,
                                     of shortcut: HotkeyChoice) -> Bool {
     guard prefix.isModifier,
-          prefix.requiredModifiers.isEmpty,
-          let prefixMask = prefix.modifierFlag else { return false }
-    if shortcut.isModifier {
-        return shortcut.requiredModifiers.contains(prefixMask)
-    }
-    return shortcut.requiredModifiers.contains(prefixMask)
+          prefix.keycode != shortcut.keycode,
+          let prefixMask = prefix.modifierFlag,
+          shortcut.requiredModifiers.contains(prefixMask) else { return false }
+    return prefix.requiredModifiers.union(prefixMask)
+        .isSubset(of: shortcut.requiredModifiers.union(shortcut.modifierFlag ?? []))
 }
 
 private enum ControlPanelUpdateState: Equatable, Sendable {
@@ -24861,29 +26300,31 @@ private enum ControlPanelUpdateState: Equatable, Sendable {
 }
 
 private func settingsWindowContentHeight(visibleScreenHeight: CGFloat?) -> CGFloat {
-    guard let visibleScreenHeight else { return 760 }
-    return max(520, min(760, visibleScreenHeight - 80))
+    guard let visibleScreenHeight else { return 440 }
+    return max(320, min(440, visibleScreenHeight - 40))
 }
 
 @MainActor
-private final class SettingsDocumentView: NSView {
-    override var isFlipped: Bool { true }
-}
-
-@MainActor
-private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var window: NSWindow?
     private var settingsWindow: NSWindow?
     private var refreshTimer: Timer?
     private var serviceOperation: ControlPanelServiceOperation?
     private var updateTask: Task<Void, Never>?
     private var updateState: ControlPanelUpdateState = .checking
+    private var hasStartedUpdateCheck = false
+    private weak var settingsUpdateHost: NSView?
+    private var settingsUpdateFingerprint = ""
     private var lastRenderFingerprint = ""
     private let settings: Settings
     private weak var paletteActionsContainer: NSStackView?
     private var permissionClickCount: [Permission: Int] = [:]
     private var resettingPermissions = false
     private var settingsDraft: ControlPanelSettingsDraft?
+    private var persistedSettingsDraft: ControlPanelSettingsDraft?
+    private var settingsSection = SettingsSection.dictation
+    private var settingsSectionOffsets: [SettingsSection: CGFloat] = [:]
+    private var settingsActionsFingerprint = ""
     private var hotkeyRecorder: HotkeyRecorderController?
     private weak var aiKeyField: NSSecureTextField?
     private weak var aiBaseURLField: NSTextField?
@@ -24897,6 +26338,20 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     private weak var localModelDownloadButton: NSButton?
     private weak var localModelRemoveButton: NSButton?
     private var exportingDownloadDiagnostics = false
+    private let historyViews = NSHashTable<HistoryArchiveView>.weakObjects()
+    private var mainHistoryView: HistoryArchiveView?
+    var runtimeStateProvider: (() -> AgentRuntimeState?)?
+    private var currentRuntimeState: AgentRuntimeState? {
+        if let runtimeStateProvider { return runtimeStateProvider() }
+        return AgentRuntimeStateStore.read()
+    }
+    private var modelStorageActionsAvailable: Bool {
+        !localModelDownloads.isRunning && currentRuntimeState?.isPreparingRuntime != true
+    }
+    var onRuntimeAction: ((String) -> Void)?
+    var onQuit: (() -> Void)?
+    private var historyChecksStarted = false
+
 
     private var language: InterfaceLanguage { settings.interfaceLanguage }
 
@@ -24904,29 +26359,6 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         self.settings = settings
         localModelDownloads = downloads
         super.init()
-    }
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        guard SuperDictateControlPanelRegistry.claimCurrentPanel() else {
-            _ = SuperDictateControlPanelRegistry.activateExistingPanelIfPresent()
-            NSApp.terminate(nil)
-            return
-        }
-        NSApp.setActivationPolicy(.regular)
-        showWindow()
-        startRefreshTimer()
-        checkForUpdates()
-        if (try? PackagedSpeechRuntime.manifest()) != nil, PackagedSpeechRuntime.python() == nil {
-            preparePackagedRuntime()
-        }
-        if settings.agentEnabled && !SuperDictateAgentService.isAgentLoadedOrRunning() {
-            beginServiceOperation(.starting)
-        }
-    }
-
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showWindow()
-        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -24937,7 +26369,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         resettingPermissions ? .terminateCancel : .terminateNow
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    func shutdown() {
         localModelDownloads.cancel()
         hotkeyRecorder?.cancel()
         hotkeyRecorder = nil
@@ -24945,7 +26377,6 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         refreshTimer = nil
         updateTask?.cancel()
         updateTask = nil
-        SuperDictateControlPanelRegistry.clearCurrentPanel()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -24955,10 +26386,13 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             hotkeyRecorder = nil
             settingsWindow = nil
             settingsDraft = nil
+            persistedSettingsDraft = nil
             aiKeyField = nil
             aiBaseURLField = nil
             aiModelField = nil
             settingsScrollView = nil
+            paletteActionsContainer = nil
+            settingsSectionOffsets.removeAll()
             pendingAIKey = ""
             return
         }
@@ -24972,27 +26406,42 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         localizedText(russian, english, language: language)
     }
 
-    private func showWindow() {
+    private func showDiagnosticWindow() {
         if let window {
+            if !window.isVisible {
+                mainHistoryView?.cancelCopyFeedback()
+                mainHistoryView?.update(entries: settings.recentTranscriptEntries.map(\.text), resetSearch: true)
+            }
             refresh(force: true)
             window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(mainHistoryView?.searchField)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 310),
-                              styleMask: [.titled, .closable, .miniaturizable],
+        let window = HistoryOverlayPanel(contentRect: NSRect(x: 0, y: 0, width: 660, height: 340),
+                              styleMask: [.borderless, .fullSizeContentView],
                               backing: .buffered,
                               defer: false)
         window.title = "SuperDictate"
-        window.contentMinSize = NSSize(width: 520, height: 310)
-        window.contentMaxSize = NSSize(width: 520, height: 310)
+        window.contentMinSize = NSSize(width: 660, height: 340)
+        window.contentMaxSize = NSSize(width: 660, height: 340)
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = true
+        window.animationBehavior = .utilityWindow
+        window.level = .floating
+        window.onEscape = { [weak window] in window?.orderOut(nil) }
         window.isReleasedWhenClosed = false
         window.delegate = self
         self.window = window
         refresh(force: true)
-        window.center()
+        if let visible = NSScreen.main?.visibleFrame {
+            window.setFrameOrigin(NSPoint(x: visible.midX-window.frame.width/2,
+                y: min(visible.maxY-window.frame.height-24, visible.midY-window.frame.height/2+visible.height*0.12)))
+        }
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(mainHistoryView?.searchField)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -25011,156 +26460,36 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private func refresh(force: Bool = false) {
-        guard let window else { return }
-        let fingerprint = renderFingerprint()
-        guard force || fingerprint != lastRenderFingerprint else { return }
-        lastRenderFingerprint = fingerprint
-        resizeCompactPanel(window)
-        window.title = t("SuperDictate — панель управления", "SuperDictate — Control Panel")
-        window.contentView = makeContentView()
+        refreshHistoryControls()
+        refreshModelStorageControls()
+        refreshSettingsUpdateSection()
+        refreshSettingsActions()
+        if let window, mainHistoryView == nil { window.contentView = makeDiagnosticContentView() }
         if let settingsWindow, settingsWindow.isVisible {
             settingsWindow.title = t("Настройки SuperDictate", "SuperDictate Settings")
         }
     }
 
-    private func resizeCompactPanel(_ window: NSWindow) {
-        let missingCount = Permission.allCases.filter { !Permissions.isGranted($0) }.count
-        let state = AgentRuntimeStateStore.read()
-        let showsModelProgress = SuperDictateAgentService.isAgentRunning()
-            && state?.status == "starting"
-            && state?.modelDownloadPhase != nil
-        let modelProgressHeight = showsModelProgress ? 26 : 0
-        let resetNoticeHeight = missingCount > 0 && CommandLine.arguments.contains("--permissions-reset-result") ? 36 : 0
-        let runtimeHeight = showsPackagedRuntimeProgress ? 140 : 0
-        let permissionRowsHeight: Int = max(0, missingCount - 1) * 28
-        let supplementaryHeight: Int = modelProgressHeight + resetNoticeHeight + runtimeHeight
-        let height = CGFloat(452 + permissionRowsHeight + supplementaryHeight)
-        let oldTop = window.frame.maxY
-        let size = NSSize(width: 520, height: height)
-        window.contentMinSize = size
-        window.contentMaxSize = size
-        window.setContentSize(size)
-        var frame = window.frame
-        frame.origin.y = oldTop - frame.height
-        window.setFrame(frame, display: false)
-    }
-
-    private func renderFingerprint() -> String {
-        let state = AgentRuntimeStateStore.read()
-        let permissions = Permission.allCases.map { Permissions.isGranted($0) ? "1" : "0" }.joined()
-        let inputDevices = settingsWindow?.isVisible == true
-            ? availableAudioInputDevices()
-                .map { "\($0.uid)=\($0.name)" }
-                .joined(separator: "|")
-            : ""
-        let stateToken: String
-        if serviceOperation != nil {
-            stateToken = "operation"
-        } else {
-            let rawStatus = state?.status ?? "none"
-            let isHealthyRuntimeState = ["ready", "recording", "transcribing"].contains(rawStatus)
-            let phase = state?.modelDownloadPhase ?? ""
-            let startupProgressClock = rawStatus == "starting"
-                && (phase == "listing" || phase == "downloading" || phase == "preparing")
-                ? String(Int(Date().timeIntervalSince1970 / 3))
-                : ""
-            let detailToken = isHealthyRuntimeState ? "" : (state?.detail ?? "")
-            let progressToken = state?.downloadProgressFraction
-                .map { String(format: "%.2f", $0) } ?? ""
-            let downloadedToken = state?.modelDownloadedBytes.map { String($0) } ?? ""
-            let totalToken = state?.modelDownloadTotalBytes.map { String($0) } ?? ""
-            let speedToken = state?.modelDownloadBytesPerSecond
-                .map { String(format: "%.0f", $0) } ?? ""
-            let etaToken = state?.modelDownloadEstimatedSecondsRemaining
-                .map { String(format: "%.0f", $0) } ?? ""
-            stateToken = [isHealthyRuntimeState ? "ready" : rawStatus,
-                          detailToken,
-                          progressToken,
-                          phase,
-                          downloadedToken,
-                          totalToken,
-                          speedToken,
-                          etaToken,
-                          startupProgressClock,
-                          String(state?.pid ?? 0),
-                          state?.speechModelReady == true ? "1" : "0"].joined(separator: "|")
-        }
-        return [language.rawValue,
-                state?.isRecording == true ? "recording" : "not-recording",
-                state?.isTranscribing == true ? "transcribing" : "not-transcribing",
-                localModelDownloads.isRunning ? "downloading-model" : "not-downloading-model",
-                serviceOperation?.rawValue ?? "idle",
-                updateStateFingerprint(),
-                SuperDictateAgentService.isAgentRunning() ? "running" : "stopped",
-                stateToken,
-                permissions,
-                settings.configuredHotkey.name,
-                settings.configuredEnterHotkey.name,
-                settings.configuredHistoryHotkey.name,
-                settings.inputDevice,
-                inputDevices,
-                settings.primaryCompletionBehavior.rawValue,
-                settings.alternateCompletionEnabled ? "alternate-on" : "alternate-off",
-                settings.removeFinalPeriod ? "remove-period-on" : "remove-period-off",
-                settings.triggerMode.rawValue,
-                settings.recordingHUDRecordingColor.rawValue,
-                settings.recordingHUDTranscribingColor.rawValue,
-                settings.recordingHUDBackgroundStyle.rawValue,
-                settings.recordingHUDSize.rawValue,
-                settings.recordingHUDVisualStyle.rawValue,
-                permissionClickCount.description].joined(separator: "::")
-    }
-
-    private func updateStateFingerprint() -> String {
-        switch updateState {
-        case .checking:
-            return "checking"
-        case .upToDate(let version):
-            return "current:\(version)"
-        case .available(let release):
-            return "available:\(release.version)"
-        case .preparing(let version, let phase):
-            return "preparing:\(version):\(phase)"
-        case .failed(let message):
-            return "failed:\(message)"
-        }
-    }
-
-    private func makeContentView() -> NSView {
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 10
-        root.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 16, right: 20)
-        root.translatesAutoresizingMaskIntoConstraints = false
-
-        root.addArrangedSubview(compactHeaderView())
-        root.addArrangedSubview(compactServiceCard())
-        root.addArrangedSubview(compactPermissionsCard())
-        root.addArrangedSubview(compactUpdateCard())
-        if showsPackagedRuntimeProgress { root.addArrangedSubview(packagedRuntimeProgressView()) }
-        root.addArrangedSubview(downloadDiagnosticsRow())
-        root.addArrangedSubview(compactPrivacyFooter())
-
-        let background = NSVisualEffectView()
-        background.material = .underWindowBackground
-        background.blendingMode = .behindWindow
-        background.state = .active
-        background.addSubview(root)
-
+    private func makeDiagnosticContentView() -> NSView {
+        let surface = SpotlightPanelSurface(frame: NSRect(x: 0, y: 0, width: 660, height: 340))
+        let archive = HistoryArchiveView(frame: surface.contentView.bounds)
+        archive.translatesAutoresizingMaskIntoConstraints = false
+        surface.contentView.addSubview(archive)
         NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-            root.topAnchor.constraint(equalTo: background.topAnchor),
-            root.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+            archive.leadingAnchor.constraint(equalTo: surface.contentView.leadingAnchor),
+            archive.trailingAnchor.constraint(equalTo: surface.contentView.trailingAnchor),
+            archive.topAnchor.constraint(equalTo: surface.contentView.topAnchor),
+            archive.bottomAnchor.constraint(equalTo: surface.contentView.bottomAnchor),
         ])
-
-        let innerWidthInset = -(root.edgeInsets.left + root.edgeInsets.right)
-        for view in root.arrangedSubviews {
-            view.widthAnchor.constraint(equalTo: root.widthAnchor,
-                                        constant: innerWidthInset).isActive = true
+        archive.onCopy = { _ in }
+        archive.onClose = { [weak self] in self?.window?.orderOut(nil) }
+        archive.onAction = { [weak self] action in
+            if action == .settings { self?.showHistorySettings() }
         }
-        return background
+        mainHistoryView = archive
+        attachHistoryControls(archive)
+        archive.update(entries: [], resetSearch: true)
+        return surface
     }
 
     private var showsPackagedRuntimeProgress: Bool {
@@ -25205,181 +26534,233 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private func makeSettingsContentView() -> NSView {
+        if persistedSettingsDraft == nil { persistedSettingsDraft = ControlPanelSettingsDraft(settings: settings) }
         let draft = settingsDraft ?? ControlPanelSettingsDraft(settings: settings)
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 11
-        root.edgeInsets = NSEdgeInsets(top: 22, left: 24, bottom: 22, right: 24)
-        root.translatesAutoresizingMaskIntoConstraints = false
-
-        root.addArrangedSubview(settingsHeaderView())
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(localSpeechModelSection(draft))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(menuBarVisibilityRow(draft))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(hotkeyRow(
-            title: t("Диктовка", "Dictation"),
-            shortcut: draft.dictationHotkey,
-            kind: .dictation,
-            toolTip: draft.triggerMode == .hold
-                ? t("Удерживайте для записи. Отпустите, чтобы распознать и вставить текст.",
-                    "Hold to record. Release to transcribe and insert text.")
-                : t("Начать запись. Повторное нажатие завершает её выбранным способом.",
-                    "Start recording. Press again to finish using the selected action.")
-        ))
-        root.addArrangedSubview(holdToDictateRow(draft))
-        root.addArrangedSubview(primaryCompletionBehaviorRow(draft))
-        root.addArrangedSubview(alternateCompletionRow(draft))
-        root.addArrangedSubview(enterDelayRow(draft))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(aiCleanupSection(draft))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(hotkeyRow(
-            title: t("История", "History"),
-            shortcut: draft.historyHotkey,
-            kind: .history,
-            toolTip: t("Открыть или закрыть последние транскрипции.",
-                       "Open or close recent transcriptions.")
-        ))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(audioFileOutputDirectoryRow(draft))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(microphoneSettingsRow(draft))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(panelLabel(t("Обработка текста", "Text processing"),
-                                           size: 12,
-                                           weight: .semibold,
-                                           color: .secondaryLabelColor))
-        root.addArrangedSubview(removeFinalPeriodRow(draft))
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(popupRow(
-            title: t("Визуал записи", "Recording appearance"),
-            detail: t("Волны вокруг чёлки или классическая капсула рядом с полем ввода.",
-                      "Waves around the notch or the classic capsule near the text field."),
-            selectedValue: draft.visualStyle.rawValue,
-            options: [(t("Волны у чёлки", "Notch waves"), RecordingHUDVisualStyle.notch.rawValue),
-                      (t("Капсула", "Capsule"), RecordingHUDVisualStyle.capsule.rawValue)],
-            action: #selector(selectRecordingHUDVisualStyle(_:)),
-            toolTip: t("На экране без чёлки используется капсула.",
-                       "Displays without a notch use the capsule.")
-        ))
-        root.addArrangedSubview(separator())
-        if draft.visualStyle == .notch {
-            root.addArrangedSubview(notchPaletteSection(draft))
-        } else {
-            root.addArrangedSubview(separator())
-            root.addArrangedSubview(popupRow(
-                title: t("Размер капсулы", "Capsule size"),
-                detail: t("Размер плавающего индикатора записи.",
-                          "Size of the floating recording indicator."),
-                selectedValue: draft.hudSize.rawValue,
-                options: RecordingHUDSize.allCases.map { (localizedHUDSizeName($0), $0.rawValue) },
-                action: #selector(selectRecordingHUDSize(_:)),
-                toolTip: t("Выбрать компактную, обычную или крупную капсулу.",
-                           "Choose a compact, standard, or large capsule.")
-            ))
-            root.addArrangedSubview(popupRow(
-                title: t("Цвет записи", "Recording color"),
-                detail: t("Цвет аудиоволн, пока микрофон слушает.",
-                          "Color used while the microphone is listening."),
-                selectedValue: draft.recordingColor.rawValue,
-                options: RecordingHUDAccentColor.allCases.map { (localizedColorName($0), $0.rawValue) },
-                action: #selector(selectRecordingHUDRecordingColor(_:)),
-                toolTip: t("Цвет индикатора во время записи.", "Indicator color while recording.")
-            ))
-            root.addArrangedSubview(popupRow(
-                title: t("Цвет транскрибации", "Transcribing color"),
-                detail: t("Цвет анимации во время распознавания речи.",
-                          "Color used while speech is being converted to text."),
-                selectedValue: draft.transcribingColor.rawValue,
-                options: RecordingHUDAccentColor.allCases.map { (localizedColorName($0), $0.rawValue) },
-                action: #selector(selectRecordingHUDTranscribingColor(_:)),
-                toolTip: t("Цвет индикатора во время распознавания речи.",
-                           "Indicator color while speech is being transcribed.")
-            ))
-            root.addArrangedSubview(popupRow(
-                title: t("Фон капсулы", "HUD background"),
-                detail: t("Системная тема или постоянный светлый/тёмный фон.",
-                          "Follow the system appearance or use a fixed background."),
-                selectedValue: draft.backgroundStyle.rawValue,
-                options: RecordingHUDBackgroundStyle.allCases.map { (localizedBackgroundName($0), $0.rawValue) },
-                action: #selector(selectRecordingHUDBackgroundStyle(_:)),
-                toolTip: t("Выбрать фон плавающего индикатора диктовки.",
-                           "Choose the floating dictation indicator background.")
-            ))
+        aiKeyField = nil
+        aiBaseURLField = nil
+        aiModelField = nil
+        localModelStatusLabel = nil
+        localModelProgress = nil
+        localModelStatusContainer = nil
+        localModelDownloadButton = nil
+        localModelRemoveButton = nil
+        settingsUpdateHost = nil
+        let size = settingsWindow?.contentView?.bounds.size ?? NSSize(width: 430, height: 440)
+        let surface = SpotlightPanelSurface(frame: NSRect(origin: .zero, size: size), cornerRadius: 16)
+        surface.widthAnchor.constraint(equalToConstant: size.width).isActive = true
+        let workspace = SettingsWorkspaceView(frame: surface.contentView.bounds,
+            section: settingsSection, language: language, body: settingsSectionContent(draft),
+            actions: settingsActionsRow(draft: draft))
+        workspace.autoresizingMask = [.width, .height]
+        workspace.onSelectSection = { [weak self] section in
+            self?.selectSettingsSection(section)
         }
-        root.addArrangedSubview(separator())
-        root.addArrangedSubview(privacyInfoView())
+        surface.contentView.addSubview(workspace)
+        settingsScrollView = workspace.scrollView
+        paletteActionsContainer = workspace.actionsContainer
+        settingsActionsFingerprint = settingsActionState(draft)
+        return surface
+    }
 
-        let background = NSVisualEffectView()
-        background.material = .underWindowBackground
-        background.blendingMode = .behindWindow
-        background.state = .active
+    private func selectSettingsSection(_ section: SettingsSection) {
+        guard section != settingsSection, SettingsSection.available.contains(section) else { return }
+        settingsSectionOffsets[settingsSection] = settingsScrollView?.contentView.bounds.origin.y ?? 0
+        captureAISettingsFields()
+        settingsSection = section
+        refreshSettingsWindow(captureFields: false, restoreOffset: settingsSectionOffsets[section] ?? 0)
+    }
 
-        let scroll = NSScrollView()
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.drawsBackground = false
-        scroll.contentView.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        settingsScrollView = scroll
-
-        let document = SettingsDocumentView()
-        document.translatesAutoresizingMaskIntoConstraints = false
-        document.addSubview(root)
-        scroll.documentView = document
-        background.addSubview(scroll)
-
-        let footer = NSView()
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        let divider = separator()
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        let actions = NSStackView()
-        actions.orientation = .vertical
-        actions.alignment = .leading
-        let actionRow = settingsActionsRow(draft: draft)
-        actions.addArrangedSubview(actionRow)
-        actionRow.widthAnchor.constraint(equalTo: actions.widthAnchor).isActive = true
-        paletteActionsContainer = actions
-        actions.translatesAutoresizingMaskIntoConstraints = false
-        footer.addSubview(divider)
-        footer.addSubview(actions)
-        background.addSubview(footer)
-
-        NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: background.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor),
-            footer.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-            footer.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-            footer.bottomAnchor.constraint(equalTo: background.bottomAnchor),
-            divider.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
-            divider.topAnchor.constraint(equalTo: footer.topAnchor),
-            actions.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 14),
-            actions.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 24),
-            actions.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -24),
-            actions.bottomAnchor.constraint(equalTo: footer.bottomAnchor, constant: -14),
-            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            root.leadingAnchor.constraint(equalTo: document.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: document.trailingAnchor),
-            root.topAnchor.constraint(equalTo: document.topAnchor),
-            root.bottomAnchor.constraint(equalTo: document.bottomAnchor),
-        ])
-
-        let innerWidthInset = -(root.edgeInsets.left + root.edgeInsets.right)
-        for view in root.arrangedSubviews {
-            view.widthAnchor.constraint(equalTo: root.widthAnchor,
-                                        constant: innerWidthInset).isActive = true
+    private func settingsSectionContent(_ draft: ControlPanelSettingsDraft) -> NSView {
+        func group(_ rows: [NSView], _ title: String? = nil) -> NSView {
+            SettingsWorkspaceView.group(rows, title: title)
         }
-        return background
+        var sections: [NSView] = []
+        switch settingsSection {
+        case .general:
+            var appRows = [menuBarVisibilityRow(draft), settingsLanguageRow(), usageStatisticsRow(draft)]
+            if AppDistribution.isAppStore { appRows.append(launchAtLoginRow()) }
+            sections = [group(appRows, t("Приложение", "Application")),
+                group(settingsPermissionRows(), t("Разрешения macOS", "macOS permissions"))]
+            if !AppDistribution.isAppStore { sections.append(group([settingsPermissionRecoveryRow()])) }
+            if AppDistribution.allowsSelfUpdates {
+                let updates = NSView()
+                settingsUpdateHost = updates
+                settingsUpdateFingerprint = ""
+                refreshSettingsUpdateSection()
+                sections.append(group([updates], t("Обновления", "Updates")))
+            }
+            sections.append(group([downloadDiagnosticsRow(), privacyInfoView()], t("Помощь и данные", "Help & data")))
+            sections.append(group([SettingsWorkspaceView.row("SuperDictate · v\(currentBundleVersion())",
+                control: panelButton(t("Выйти", "Quit"), action: #selector(quitApplicationClicked(_:))))]))
+        case .dictation:
+            sections = [
+                group([
+                    holdToDictateRow(draft),
+                    hotkeyRow(title: t("Клавиша записи", "Recording key"), shortcut: draft.dictationHotkey,
+                        kind: .dictation, toolTip: draft.triggerMode == .hold
+                            ? t("Удерживайте для записи. Отпустите, чтобы распознать и вставить текст.",
+                                "Hold to record. Release to transcribe and insert text.")
+                            : t("Начать запись. Повторное нажатие завершает её выбранным способом.",
+                                "Start recording. Press again to finish using the selected action.")),
+                ], t("Запись", "Recording")),
+                SettingsWorkspaceView.note(draft.triggerMode == .hold
+                    ? t("Удерживайте клавишу, пока говорите. Отпустите, чтобы завершить.",
+                        "Hold the key while speaking. Release it to finish.")
+                    : t("Нажмите клавишу для записи. Нажмите ещё раз, чтобы завершить.",
+                        "Press the key to record. Press it again to finish.")),
+                group([primaryCompletionBehaviorRow(draft), alternateCompletionRow(draft)],
+                    t("Вставка текста", "Text insertion")),
+                SettingsWorkspaceView.note(t("Дополнительное сочетание действует только во время записи.",
+                    "The alternative shortcut works only while recording.")),
+                group([
+                    hotkeyRow(title: t("История", "History"), shortcut: draft.historyHotkey,
+                        kind: .history, toolTip: t("Открыть или закрыть последние транскрипции.",
+                            "Open or close recent transcriptions.")),
+                ], t("Другие сочетания", "Other shortcuts")),
+                group([microphoneSettingsRow(draft), localSpeechModelSection(draft)],
+                    t("Распознавание", "Speech recognition")),
+                group([enterDelayRow(draft), removeFinalPeriodRow(draft)],
+                    t("Обработка текста", "Text processing")),
+                group([audioFileOutputDirectoryRow(draft)], t("Аудиофайлы", "Audio files")),
+            ]
+            if AppDistribution.allowsAICleanup { sections.append(group([aiCleanupSection(draft)], t("AI-чистка", "AI cleanup"))) }
+        case .models:
+            sections = [group([localSpeechModelSection(draft)], t("Распознавание речи", "Speech recognition")),
+                group([audioFileOutputDirectoryRow(draft)], t("Аудиофайлы", "Audio files"))]
+        case .appearance:
+            sections.append(group([popupRow(
+                title: t("Индикатор записи", "Recording indicator"),
+                detail: t("Волны у края экрана или плавающая капсула.",
+                    "Waves at the screen edge or a floating capsule."),
+                selectedValue: draft.visualStyle.rawValue,
+                options: [(t("Волны сверху", "Top waves"), RecordingHUDVisualStyle.notch.rawValue),
+                    (t("Капсула", "Capsule"), RecordingHUDVisualStyle.capsule.rawValue)],
+                action: #selector(selectRecordingHUDVisualStyle(_:)),
+                toolTip: t("Волны обтекают чёлку, а на экране без неё появляются сверху по центру.",
+                    "Waves surround the notch, or appear at the top center on displays without one."))]))
+            if draft.visualStyle == .notch {
+                sections.append(group([notchPaletteSection(draft)]))
+            } else {
+                sections.append(group([
+                    popupRow(title: t("Размер капсулы", "Capsule size"),
+                        detail: t("Размер плавающего индикатора записи.", "Size of the floating recording indicator."),
+                        selectedValue: draft.hudSize.rawValue,
+                        options: RecordingHUDSize.allCases.map { (localizedHUDSizeName($0), $0.rawValue) },
+                        action: #selector(selectRecordingHUDSize(_:))),
+                    popupRow(title: t("Цвет записи", "Recording color"),
+                        detail: t("Пока микрофон слушает.", "While the microphone is listening."),
+                        selectedValue: draft.recordingColor.rawValue,
+                        options: RecordingHUDAccentColor.allCases.map { (localizedColorName($0), $0.rawValue) },
+                        action: #selector(selectRecordingHUDRecordingColor(_:))),
+                    popupRow(title: t("Цвет транскрибации", "Transcribing color"),
+                        detail: t("Во время распознавания речи.", "While speech is being transcribed."),
+                        selectedValue: draft.transcribingColor.rawValue,
+                        options: RecordingHUDAccentColor.allCases.map { (localizedColorName($0), $0.rawValue) },
+                        action: #selector(selectRecordingHUDTranscribingColor(_:))),
+                    popupRow(title: t("Фон капсулы", "Capsule background"),
+                        detail: t("Системная тема или постоянный фон.", "System appearance or a fixed background."),
+                        selectedValue: draft.backgroundStyle.rawValue,
+                        options: RecordingHUDBackgroundStyle.allCases.map { (localizedBackgroundName($0), $0.rawValue) },
+                        action: #selector(selectRecordingHUDBackgroundStyle(_:))),
+                ]))
+            }
+        case .privacy:
+            sections = [group(settingsPermissionRows(), t("Разрешения macOS", "macOS permissions")),
+                group([privacyInfoView()], t("Ваши данные", "Your data"))]
+            if !AppDistribution.isAppStore {
+                sections.append(settingsPermissionRecoveryRow())
+            }
+        case .aiCleanup:
+            sections = [group([aiCleanupSection(draft)])]
+        case .about:
+            if AppDistribution.allowsSelfUpdates {
+                let updates = NSView()
+                settingsUpdateHost = updates
+                settingsUpdateFingerprint = ""
+                refreshSettingsUpdateSection()
+                sections.append(group([updates], t("Обновления", "Updates")))
+            }
+            sections.append(group([downloadDiagnosticsRow()], t("Диагностика", "Diagnostics")))
+            sections.append(NSStackView(views: [panelButton(t("Выйти из SuperDictate", "Quit SuperDictate"),
+                action: #selector(quitApplicationClicked(_:))), NSView()]))
+        }
+        return SettingsWorkspaceView.page(sections)
+    }
+
+    private func settingsLanguageRow() -> NSView {
+        let control = NSSegmentedControl(labels: ["Русский", "English"], trackingMode: .selectOne,
+            target: self, action: #selector(selectInterfaceLanguage(_:)))
+        control.selectedSegment = language == .russian ? 0 : 1
+        control.controlSize = .small
+        control.setAccessibilityLabel(t("Язык интерфейса", "Interface language"))
+        control.toolTip = t("Изменяется сразу. Язык диктовки не затрагивается.",
+            "Changes immediately. Dictation language stays the same.")
+        return SettingsWorkspaceView.row(t("Язык интерфейса", "Interface language"), control: control,
+            symbol: "character.bubble.fill", color: .systemGray)
+    }
+
+    private func settingsPermissionRows() -> [NSView] {
+        Permission.allCases.map { permission in
+            let granted = Permissions.isGranted(permission)
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 14
+            let text = NSStackView(views: [
+                panelLabel(permissionTitle(permission), size: 13, weight: .medium),
+                panelLabel(permissionDetail(permission), size: 12, color: .secondaryLabelColor),
+            ])
+            text.orientation = .vertical
+            text.alignment = .leading
+            text.spacing = 3
+            row.addArrangedSubview(text)
+            row.addArrangedSubview(NSView())
+            if granted {
+                row.addArrangedSubview(panelSymbol("checkmark.circle.fill", color: .systemGreen,
+                    description: t("Разрешено", "Granted"), pointSize: 16))
+            } else {
+                let button = panelButton(t("Разрешить", "Grant"), action: #selector(grantPermissionClicked(_:)),
+                    enabled: serviceOperation == nil)
+                button.tag = Permission.allCases.firstIndex(of: permission) ?? -1
+                row.addArrangedSubview(button)
+            }
+            return row
+        }
+    }
+
+    private func settingsPermissionRecoveryRow() -> NSView {
+        let row = NSStackView()
+        row.orientation = .vertical
+        row.alignment = .leading
+        row.spacing = 8
+        row.addArrangedSubview(panelLabel(t("Если выданное разрешение не определяется, его можно сбросить и выдать заново.",
+            "If granted access is not detected, reset permissions and grant access again."),
+            size: 11.5, color: .secondaryLabelColor))
+        let runtime = currentRuntimeState
+        row.addArrangedSubview(panelButton(t("Сбросить разрешения…", "Reset permissions…"),
+            action: #selector(resetPermissionsClicked(_:)),
+            enabled: serviceOperation == nil && !resettingPermissions && !localModelDownloads.isRunning
+                && runtime?.isRecording != true && runtime?.isTranscribing != true))
+        return row
+    }
+
+    private func settingsActionState(_ draft: ControlPanelSettingsDraft) -> String {
+        let state = currentRuntimeState
+        return "\(draft != persistedSettingsDraft)|\(settingsValidationMessage(draft) ?? "")|\(state?.isRecording == true)|\(state?.isTranscribing == true)|\(serviceOperation != nil)|\(language)"
+    }
+
+    private func refreshSettingsActions() {
+        guard let container = paletteActionsContainer, let draft = settingsDraft else { return }
+        let fingerprint = settingsActionState(draft)
+        guard fingerprint != settingsActionsFingerprint else { return }
+        settingsActionsFingerprint = fingerprint
+        for view in container.arrangedSubviews {
+            container.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        let row = settingsActionsRow(draft: draft)
+        container.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
     }
 
     private func compactHeaderView() -> NSView {
@@ -25480,32 +26861,9 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         }
     }
 
-    private func settingsHeaderView() -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 12
-
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 2
-        text.addArrangedSubview(panelLabel(t("Настройки", "Settings"), size: 20, weight: .semibold))
-        text.addArrangedSubview(panelLabel(
-            t("Изменения применяются после сохранения.",
-              "Changes apply after saving."),
-            size: 11.5,
-            color: .secondaryLabelColor
-        ))
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(panelLabel("v\(currentBundleVersion())", size: 11, color: .tertiaryLabelColor))
-        return row
-    }
-
     private func compactServiceCard() -> NSView {
         let running = SuperDictateAgentService.isAgentRunning()
-        let state = AgentRuntimeStateStore.read()
+        let state = currentRuntimeState
         let presentation = servicePresentation(running: running, state: state)
         let card = compactCard()
         let row = NSStackView()
@@ -25649,7 +27007,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         ))
         content.addArrangedSubview(header)
 
-        let runtime = AgentRuntimeStateStore.read()
+        let runtime = currentRuntimeState
         let reset = panelButton(
             resettingPermissions ? t("Сбрасываю…", "Resetting…") : t("Сбросить разрешения…", "Reset permissions…"),
             action: #selector(resetPermissionsClicked(_:)),
@@ -25659,7 +27017,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                        "If access is granted but not detected, reset permissions and grant them again. The panel and service will restart.")
         )
         reset.controlSize = .small
-        content.addArrangedSubview(reset)
+        if !AppDistribution.isAppStore { content.addArrangedSubview(reset) }
         if !missing.isEmpty, let index = CommandLine.arguments.firstIndex(of: "--permissions-reset-result"),
            CommandLine.arguments.indices.contains(index + 1) {
             let result = CommandLine.arguments[index + 1]
@@ -25714,42 +27072,35 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         return row
     }
 
-    private func compactUpdateCard() -> NSView {
-        let card = compactCard()
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 11
-        row.translatesAutoresizingMaskIntoConstraints = false
-
+    private func refreshSettingsUpdateSection() {
+        guard let host = settingsUpdateHost else { return }
         let presentation = compactUpdatePresentation()
-        row.addArrangedSubview(panelSymbol(presentation.symbol,
-                                           color: presentation.color,
-                                           description: t("Обновления", "Updates"),
-                                           pointSize: 17))
-        let text = NSStackView()
+        let fingerprint = "\(presentation.title)|\(presentation.detail)|\(presentation.buttonTitle ?? "")|\(presentation.buttonEnabled)|\(language)"
+        guard fingerprint != settingsUpdateFingerprint else { return }
+        settingsUpdateFingerprint = fingerprint
+        host.subviews.forEach { $0.removeFromSuperview() }
+        let card = compactUpdateCard()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        pin(card, inside: host, horizontal: 0, vertical: 0)
+    }
+
+    private func compactUpdateCard() -> NSView {
+        let presentation = compactUpdatePresentation()
+        let text = NSStackView(views: [
+            panelLabel(presentation.title, size: 13, weight: .medium),
+            panelLabel(presentation.detail, size: 12, color: .secondaryLabelColor),
+        ])
         text.orientation = .vertical
         text.alignment = .leading
-        text.spacing = 1
-        text.addArrangedSubview(panelLabel(presentation.title, size: 12.5, weight: .semibold))
-        let detail = panelLabel(presentation.detail, size: 11, color: .secondaryLabelColor)
-        detail.maximumNumberOfLines = 1
-        detail.lineBreakMode = .byTruncatingTail
-        detail.toolTip = presentation.detail
-        text.addArrangedSubview(detail)
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        if let buttonTitle = presentation.buttonTitle,
-           let action = presentation.action {
-            let button = panelButton(buttonTitle,
-                                     action: action,
-                                     enabled: presentation.buttonEnabled,
-                                     toolTip: presentation.buttonToolTip)
-            button.controlSize = .small
-            row.addArrangedSubview(button)
+        text.spacing = 3
+        let row = NSStackView(views: [text, NSView()])
+        row.alignment = .centerY
+        row.spacing = 14
+        if let title = presentation.buttonTitle, let action = presentation.action {
+            row.addArrangedSubview(panelButton(title, action: action, enabled: presentation.buttonEnabled,
+                toolTip: presentation.buttonToolTip))
         }
-        pin(row, inside: card, horizontal: 13, vertical: 9)
-        return card
+        return row
     }
 
     private func compactUpdatePresentation() -> (symbol: String,
@@ -25762,6 +27113,13 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                                                    buttonToolTip: String?) {
         switch updateState {
         case .checking:
+            if !hasStartedUpdateCheck {
+                return ("arrow.down.circle", .secondaryLabelColor,
+                        t("Обновления", "Updates"),
+                        t("Установлена v\(currentBundleVersion())", "Installed v\(currentBundleVersion())"),
+                        t("Проверить", "Check"), #selector(updateButtonClicked(_:)), true,
+                        t("Проверить наличие обновлений", "Check for updates"))
+            }
             return ("arrow.triangle.2.circlepath", .systemBlue,
                     t("Проверяю обновления", "Checking for updates"),
                     t("Установлена v\(currentBundleVersion())", "Installed v\(currentBundleVersion())"),
@@ -25778,7 +27136,8 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                     t("Доступна версия v\(release.version)", "Version v\(release.version) is available"),
                     t("Скачается, проверится и установится автоматически",
                       "Downloads, verifies, and installs automatically"),
-                    t("Обновить", "Update"), #selector(updateButtonClicked(_:)), serviceOperation == nil,
+                    t("Обновить", "Update"), #selector(updateButtonClicked(_:)),
+                    serviceOperation == nil && !stateIsBusyForUpdate(currentRuntimeState),
                     t("Обновить SuperDictate до v\(release.version) одной кнопкой",
                       "Update SuperDictate to v\(release.version) with one click"))
         case .preparing(let version, let phase):
@@ -25877,6 +27236,11 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private func checkForUpdates() {
+        hasStartedUpdateCheck = true
+        #if APP_STORE
+        updateState = .upToDate(currentBundleVersion())
+        refreshHistoryControls()
+        #else
         updateTask?.cancel()
         updateState = .checking
         refresh(force: true)
@@ -25905,6 +27269,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             self.lastRenderFingerprint = ""
             self.refresh(force: true)
         }
+        #endif
     }
 
     private func localizedUpdateFailure(_ failure: UpdateCheckFailure) -> String {
@@ -25922,7 +27287,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private func beginInAppUpdate(for release: GitHubRelease) {
-        guard updateTask == nil else { return }
+        guard updateTask == nil, !stateIsBusyForUpdate(currentRuntimeState) else { return }
         let version = release.version
         updateState = .preparing(
             version: version,
@@ -25967,6 +27332,9 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private func launchPreparedUpdate(_ prepared: PreparedSuperDictateUpdate) throws {
+        #if APP_STORE
+        throw SuperDictateUpdateInstallerError.appNotWritable
+        #else
         let statePath = try createPrivateUpdateProgressStateFile()
         let helperLog = try openPrivateUpdateHelperLog()
         let appURL = Bundle.main.bundleURL
@@ -26021,6 +27389,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             NSApp.terminate(nil)
         }
+        #endif
     }
 
     private func launchUpdateProgressApp(statePath: String,
@@ -26098,155 +27467,72 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         return row
     }
 
-    private func hotkeyRow(title: String,
-                           shortcut: HotkeyChoice,
-                           kind: ControlPanelShortcutKind,
-                           toolTip: String) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 14
-
-        row.addArrangedSubview(panelLabel(title, size: 13, weight: .semibold))
-        row.addArrangedSubview(NSView())
-        let button = panelButton(localizedHotkeyName(shortcut, language: language),
-                                 action: #selector(recordDictationShortcutClicked(_:)),
-                                 enabled: serviceOperation == nil,
-                                 toolTip: toolTip)
+    private func hotkeyRow(title: String, shortcut: HotkeyChoice,
+                           kind: ControlPanelShortcutKind, toolTip: String) -> NSView {
+        let button = panelButton(SettingsWorkspaceView.shortcutName(localizedHotkeyName(shortcut, language: language)),
+            action: #selector(recordDictationShortcutClicked(_:)), enabled: serviceOperation == nil,
+            toolTip: toolTip)
         button.tag = kind.rawValue
-        button.controlSize = .regular
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        button.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        row.addArrangedSubview(button)
-        return row
+        button.isBordered = false
+        button.font = .systemFont(ofSize: 12)
+        button.contentTintColor = .secondaryLabelColor
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.widthAnchor.constraint(lessThanOrEqualToConstant: 166).isActive = true
+        return SettingsWorkspaceView.row(title, control: button,
+            symbol: kind == .history ? "clock.arrow.circlepath" : "keyboard",
+            color: kind == .history ? .systemOrange : .systemGray)
     }
 
     private func holdToDictateRow(_ draft: ControlPanelSettingsDraft) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 14
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 3
-        text.addArrangedSubview(panelLabel(t("Диктовка при удержании", "Hold to dictate"),
-                                           size: 13, weight: .semibold))
-        let detail = panelLabel(
-            t("Удерживайте хоткей, пока говорите. Отпустите — текст вставится.",
-              "Hold the shortcut while speaking. Release to insert the text."),
-            size: 12, color: .secondaryLabelColor)
-        detail.maximumNumberOfLines = 2
-        detail.lineBreakMode = .byWordWrapping
-        text.addArrangedSubview(detail)
-        let toggle = NSSwitch()
-        toggle.target = self
-        toggle.action = #selector(toggleHoldToDictate(_:))
-        toggle.state = draft.triggerMode == .hold ? .on : .off
-        toggle.isEnabled = serviceOperation == nil
-        toggle.setAccessibilityLabel(t("Диктовка при удержании", "Hold to dictate"))
-        toggle.toolTip = t("Выключено: нажмите для начала записи и ещё раз для завершения.",
-                           "When off, press to start recording and press again to finish.")
-        toggle.setContentHuggingPriority(.required, for: .horizontal)
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(toggle)
-        return row
+        let control = NSSegmentedControl(labels: [t("Нажатием", "Press"), t("Удержанием", "Hold")],
+            trackingMode: .selectOne, target: self, action: #selector(selectRecordingTriggerMode(_:)))
+        control.selectedSegment = draft.triggerMode == .hold ? 1 : 0
+        control.controlSize = .small
+        control.isEnabled = serviceOperation == nil
+        control.identifier = NSUserInterfaceItemIdentifier("settings.recordingMode")
+        control.setAccessibilityLabel(t("Режим записи", "Recording mode"))
+        return SettingsWorkspaceView.row(t("Режим", "Mode"), control: control,
+            symbol: "hand.raised.fill", color: .systemTeal)
     }
 
     private func primaryCompletionBehaviorRow(_ draft: ControlPanelSettingsDraft) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 14
-
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 3
-        text.addArrangedSubview(panelLabel(draft.triggerMode == .hold
-                                            ? t("При отпускании", "On release")
-                                            : t("Повторное нажатие", "Press again"),
-                                           size: 13,
-                                           weight: .semibold))
-        text.addArrangedSubview(panelLabel(
-            t("Что сделать после вставки распознанного текста.",
-              "What to do after inserting the transcribed text."),
-            size: 12,
-            color: .secondaryLabelColor
-        ))
-
-        let control = NSSegmentedControl(
-            labels: [t("Вставить", "Insert"), t("Вставить + Enter", "Insert + Enter")],
-            trackingMode: .selectOne,
-            target: self,
-            action: #selector(selectPrimaryCompletionBehavior(_:))
-        )
-        control.selectedSegment = draft.primaryCompletionBehavior == .insert ? 0 : 1
-        control.isEnabled = serviceOperation == nil
-        control.toolTip = draft.triggerMode == .hold
-            ? t("Выберите действие при отпускании основного хоткея.",
-                "Choose what the main shortcut does when released.")
-            : t("Выберите действие при повторном нажатии основного хоткея.",
-                "Choose what the main shortcut does when pressed again.")
-        control.setContentHuggingPriority(.required, for: .horizontal)
-
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(control)
-        return row
+        let toggle = NSSwitch()
+        toggle.target = self
+        toggle.action = #selector(togglePrimaryCompletionEnter(_:))
+        toggle.state = draft.primaryCompletionBehavior.pressesEnter ? .on : .off
+        toggle.isEnabled = serviceOperation == nil
+        toggle.identifier = NSUserInterfaceItemIdentifier("settings.completionEnter")
+        toggle.setAccessibilityLabel(t("Enter после вставки", "Enter after insertion"))
+        return SettingsWorkspaceView.row(t("Enter после вставки", "Enter after insertion"), control: toggle,
+            detail: draft.triggerMode == .hold
+                ? t("При отпускании клавиши записи", "When the recording key is released")
+                : t("При повторном нажатии клавиши", "When the recording key is pressed again"))
     }
 
     private func alternateCompletionRow(_ draft: ControlPanelSettingsDraft) -> NSView {
-        let behavior = draft.primaryCompletionBehavior.opposite
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 10
-
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 3
-        text.addArrangedSubview(panelLabel(
-            behavior == .insert
-                ? t("Завершить без Enter", "Finish without Enter")
-                : t("Завершить + Enter", "Finish + Enter"),
-            size: 13,
-            weight: .semibold
-        ))
-        text.addArrangedSubview(panelLabel(
-            t("Дополнительный хоткей работает только во время записи.",
-              "The alternative shortcut only works while recording."),
-            size: 12,
-            color: .secondaryLabelColor
-        ))
-
-        let toggle = NSSwitch()
-        toggle.target = self
-        toggle.action = #selector(toggleAlternateCompletion(_:))
-        toggle.state = draft.alternateCompletionEnabled ? .on : .off
-        toggle.isEnabled = serviceOperation == nil
-        toggle.toolTip = t("Включить дополнительный способ завершения записи.",
-                           "Enable the alternative way to finish recording.")
-        toggle.setContentHuggingPriority(.required, for: .horizontal)
-
-        let button = panelButton(
-            localizedHotkeyName(draft.alternateCompletionHotkey, language: language),
-            action: #selector(recordDictationShortcutClicked(_:)),
-            enabled: draft.alternateCompletionEnabled && serviceOperation == nil,
-            toolTip: t("Изменить дополнительный хоткей завершения.",
-                       "Change the alternative finish shortcut.")
-        )
-        button.tag = ControlPanelShortcutKind.alternateCompletion.rawValue
-        button.controlSize = .regular
-        button.widthAnchor.constraint(equalToConstant: 200).isActive = true
-
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(toggle)
-        row.addArrangedSubview(button)
-        return row
+        let title = draft.primaryCompletionBehavior.opposite.pressesEnter
+            ? t("Завершить с Enter", "Finish with Enter") : t("Завершить без Enter", "Finish without Enter")
+        let popup = NSPopUpButton()
+        popup.target = self
+        popup.action = #selector(selectAlternateCompletionMode(_:))
+        popup.tag = ControlPanelShortcutKind.alternateCompletion.rawValue
+        popup.identifier = NSUserInterfaceItemIdentifier("settings.alternateCompletion")
+        popup.addItem(withTitle: SettingsWorkspaceView.shortcutName(localizedHotkeyName(draft.alternateCompletionHotkey, language: language)))
+        popup.lastItem?.representedObject = "enabled"
+        popup.addItem(withTitle: t("Изменить сочетание…", "Change shortcut…"))
+        popup.lastItem?.representedObject = "edit"
+        popup.menu?.addItem(.separator())
+        popup.addItem(withTitle: t("Не использовать", "Not used"))
+        popup.lastItem?.representedObject = "disabled"
+        popup.selectItem(at: draft.alternateCompletionEnabled ? 0 : popup.numberOfItems-1)
+        popup.isBordered = false
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: 12)
+        popup.isEnabled = serviceOperation == nil
+        popup.setAccessibilityLabel(title)
+        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        popup.widthAnchor.constraint(lessThanOrEqualToConstant: 166).isActive = true
+        return SettingsWorkspaceView.row(title, control: popup)
     }
 
     private static let enterDelayOptions: [(title: String, value: String)] = [
@@ -26275,158 +27561,110 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         let section = NSStackView()
         section.orientation = .vertical
         section.alignment = .leading
-        section.spacing = 8
-
-        section.addArrangedSubview(panelLabel(t("AI-чистка текста", "AI Cleanup"),
-                                              size: 13,
-                                              weight: .semibold))
-        let detail = panelLabel(
-            t("Необязательно: после распознавания текст отправляется на OpenAI-совместимый сервер для исправления грамматики и пунктуации. По умолчанию выключено.",
-              "Optional: after transcription the text is sent to an OpenAI-compatible endpoint to fix grammar and punctuation. Off by default."),
-            size: 12,
-            color: .secondaryLabelColor
-        )
-        detail.preferredMaxLayoutWidth = 620
-        section.addArrangedSubview(detail)
-
+        section.spacing = 16
         let hasKey = AIKeyStore.read() != nil
-        let enableRow = NSStackView()
-        enableRow.orientation = .horizontal
-        enableRow.alignment = .centerY
-        enableRow.spacing = 10
         let toggle = NSSwitch()
         toggle.target = self
         toggle.action = #selector(toggleAICleanupDraft(_:))
         toggle.state = draft.aiCleanupEnabled ? .on : .off
         toggle.isEnabled = hasKey
+        toggle.setAccessibilityLabel(t("Включить AI-чистку", "Enable AI cleanup"))
         toggle.toolTip = hasKey
-            ? t("Включить AI-чистку после распознавания.",
-                "Enable AI cleanup after transcription.")
+            ? t("Включить AI-чистку после распознавания.", "Enable AI cleanup after transcription.")
             : t("Сначала сохраните API-ключ.", "Save an API key first.")
-        toggle.setContentHuggingPriority(.required, for: .horizontal)
-        enableRow.addArrangedSubview(toggle)
-        enableRow.addArrangedSubview(panelLabel(
-            t("Включить AI-чистку", "Enable AI cleanup"),
-            size: 12
-        ))
+        let enableRow = NSStackView(views: [
+            panelLabel(t("Включить AI-чистку", "Enable AI cleanup"), size: 13, weight: .medium), NSView(), toggle,
+        ])
+        enableRow.alignment = .centerY
         section.addArrangedSubview(enableRow)
 
+        func addField(_ field: NSTextField, title: String) {
+            field.font = .systemFont(ofSize: 13)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            field.setAccessibilityLabel(title)
+            let label = panelLabel(title, size: 12, color: .secondaryLabelColor)
+            let stack = NSStackView(views: [label, field])
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 6
+            section.addArrangedSubview(stack)
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
         let urlField = NSTextField(string: draft.aiCleanupBaseURL)
         urlField.placeholderString = AICleanupSettings.defaultBaseURL
-        urlField.font = .systemFont(ofSize: 12)
         urlField.target = self
         urlField.action = #selector(aiCleanupBaseURLChanged(_:))
-        urlField.toolTip = t("Базовый URL OpenAI-совместимого API (без /chat/completions).",
-                             "Base URL of the OpenAI-compatible API (without /chat/completions).")
-        urlField.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        urlField.toolTip = t("HTTPS-адрес OpenAI-совместимого API, без /chat/completions.",
+            "HTTPS URL of the OpenAI-compatible API, without /chat/completions.")
+        urlField.delegate = self
         aiBaseURLField = urlField
-        section.addArrangedSubview(urlField)
+        addField(urlField, title: t("Адрес сервера", "Server URL"))
 
         let modelField = NSTextField(string: draft.aiCleanupModel)
         modelField.placeholderString = AICleanupSettings.defaultModel
-        modelField.font = .systemFont(ofSize: 12)
         modelField.target = self
         modelField.action = #selector(aiCleanupModelChanged(_:))
-        modelField.toolTip = t("Имя модели на выбранном сервере.",
-                               "Model name on the configured endpoint.")
-        modelField.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        modelField.delegate = self
         aiModelField = modelField
-        section.addArrangedSubview(modelField)
+        addField(modelField, title: t("Модель", "Model"))
 
-        let keyRow = NSStackView()
-        keyRow.orientation = .horizontal
-        keyRow.alignment = .centerY
-        keyRow.spacing = 8
         let keyField = NSSecureTextField()
         keyField.stringValue = pendingAIKey
-        keyField.placeholderString = hasKey
-            ? t("•••• сохранён", "•••• saved")
-            : t("API-ключ", "API key")
-        keyField.font = .systemFont(ofSize: 12)
+        keyField.placeholderString = hasKey ? t("•••• сохранён", "•••• saved") : t("API-ключ", "API key")
+        keyField.font = .systemFont(ofSize: 13)
+        keyField.setAccessibilityLabel(t("API-ключ", "API key"))
         keyField.toolTip = t("Ключ хранится только в Связке ключей macOS.",
-                             "The key is stored only in the macOS Keychain.")
-        keyField.widthAnchor.constraint(equalToConstant: 200).isActive = true
+            "The key is stored only in the macOS Keychain.")
+        keyField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        keyField.delegate = self
         aiKeyField = keyField
-        keyRow.addArrangedSubview(keyField)
-        keyRow.addArrangedSubview(panelButton(
-            t("Сохранить ключ", "Save Key"),
-            action: #selector(saveAIKeyClicked(_:)),
-            toolTip: t("Записать ключ в Связку ключей macOS.",
-                       "Write the key to the macOS Keychain.")
-        ))
-        keyRow.addArrangedSubview(panelButton(
-            t("Удалить ключ", "Remove Key"),
-            action: #selector(removeAIKeyClicked(_:)),
-            enabled: hasKey,
-            toolTip: t("Удалить сохранённый ключ из Связки ключей.",
-                       "Delete the saved key from the Keychain.")
-        ))
-        keyRow.addArrangedSubview(panelButton(
-            t("Проверить подключение", "Test Connection"),
-            action: #selector(testAICleanupConnectionClicked(_:)),
-            enabled: hasKey,
-            toolTip: t("Отправить тестовый запрос к {базовый URL}/models.",
-                       "Send a test request to {base URL}/models.")
-        ))
-        section.addArrangedSubview(keyRow)
+        let keyRow = NSStackView(views: [keyField,
+            panelButton(t("Сохранить ключ", "Save Key"), action: #selector(saveAIKeyClicked(_:)))])
+        keyRow.spacing = 10
+        let keyGroup = NSStackView(views: [panelLabel(t("API-ключ", "API key"), size: 12, color: .secondaryLabelColor), keyRow])
+        keyGroup.orientation = .vertical
+        keyGroup.alignment = .leading
+        keyGroup.spacing = 6
+        keyRow.widthAnchor.constraint(equalTo: keyGroup.widthAnchor).isActive = true
+        section.addArrangedSubview(keyGroup)
 
-        let privacyNote = panelLabel(
-            t("Внимание: продиктованный текст отправляется выбранному провайдеру. Бесплатные тарифы (например, OpenCode Zen) могут сохранять отправленный текст для улучшения модели — перед диктовкой личных текстов проверьте политику данных провайдера.",
-              "Note: dictated text is sent to the configured provider. Free tiers (e.g. OpenCode Zen) may retain submitted text for model improvement — check your provider's data policy before dictating personal content."),
-            size: 11.5,
-            color: .secondaryLabelColor
-        )
-        privacyNote.preferredMaxLayoutWidth = 620
-        section.addArrangedSubview(privacyNote)
-
-        let docsLink = NSButton(title: "console.groq.com",
-                                target: self,
-                                action: #selector(openAIProviderDocsClicked(_:)))
+        let docsLink = NSButton(title: "console.groq.com", target: self, action: #selector(openAIProviderDocsClicked(_:)))
         docsLink.isBordered = false
-        docsLink.font = .systemFont(ofSize: 11.5)
-        docsLink.contentTintColor = .systemBlue
-        docsLink.toolTip = "https://console.groq.com/keys"
+        docsLink.contentTintColor = .linkColor
         docsLink.setContentHuggingPriority(.required, for: .horizontal)
-        section.addArrangedSubview(docsLink)
-
+        let connectionActions = NSStackView(views: [
+            panelButton(t("Проверить подключение", "Test Connection"),
+                action: #selector(testAICleanupConnectionClicked(_:)), enabled: hasKey),
+            panelButton(t("Удалить ключ", "Remove Key"), action: #selector(removeAIKeyClicked(_:)), enabled: hasKey),
+            NSView(),
+        ])
+        connectionActions.spacing = 8
+        let actions = NSStackView(views: [connectionActions, docsLink])
+        actions.orientation = .vertical
+        actions.alignment = .leading
+        actions.spacing = 6
+        connectionActions.widthAnchor.constraint(equalTo: actions.widthAnchor).isActive = true
+        section.addArrangedSubview(actions)
+        let privacy = panelLabel(t(
+            "При включении продиктованный текст отправляется выбранному провайдеру. Аудио остаётся на Mac. Перед использованием проверьте политику хранения данных провайдера.",
+            "When enabled, dictated text is sent to your chosen provider. Audio stays on your Mac. Check the provider’s data retention policy before use."),
+            size: 11.5, color: .secondaryLabelColor)
+        privacy.preferredMaxLayoutWidth = 600
+        privacy.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        section.addArrangedSubview(privacy)
+        for view in section.arrangedSubviews {
+            view.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
+        }
         return section
     }
 
     private func audioFileOutputDirectoryRow(_ draft: ControlPanelSettingsDraft) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 14
-
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 3
-        text.addArrangedSubview(panelLabel(t("Транскрибация аудиофайлов", "Audio file transcription"),
-                                           size: 13,
-                                           weight: .semibold))
-        let abbreviatedPath = (draft.audioFileTranscriptionOutputDirectory as NSString)
-            .abbreviatingWithTildeInPath
-        let detail = panelLabel(
-            t("Текстовые файлы сохраняются в \(abbreviatedPath).",
-              "Text files are saved to \(abbreviatedPath)."),
-            size: 12,
-            color: .secondaryLabelColor
-        )
-        detail.maximumNumberOfLines = 2
-        detail.lineBreakMode = .byTruncatingMiddle
-        detail.toolTip = draft.audioFileTranscriptionOutputDirectory
-        text.addArrangedSubview(detail)
-
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(panelButton(
-            t("Изменить…", "Change…"),
+        let button = panelButton(t("Изменить…", "Change…"),
             action: #selector(chooseAudioFileOutputDirectoryClicked(_:)),
-            toolTip: t("Выбрать папку для готовых .txt-файлов.",
-                       "Choose where completed .txt files are saved.")
-        ))
-        return row
+            toolTip: t("Выбрать папку для готовых .txt-файлов.", "Choose a folder for completed .txt files."))
+        button.controlSize = .small
+        return SettingsWorkspaceView.row(t("Папка транскрипций", "Transcript folder"), control: button,
+            detail: (draft.audioFileTranscriptionOutputDirectory as NSString).abbreviatingWithTildeInPath)
     }
 
     private func microphoneSettingsRow(_ draft: ControlPanelSettingsDraft) -> NSView {
@@ -26453,23 +27691,6 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                 "Follow the input selected in macOS settings."
             )
         }
-
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 14
-
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 3
-        text.addArrangedSubview(panelLabel(t("Микрофон", "Microphone"),
-                                           size: 13,
-                                           weight: .semibold))
-        let detail = panelLabel(detailText, size: 12, color: .secondaryLabelColor)
-        detail.maximumNumberOfLines = 2
-        detail.lineBreakMode = .byWordWrapping
-        text.addArrangedSubview(detail)
 
         let popup = NSPopUpButton()
         popup.target = self
@@ -26502,11 +27723,16 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             popup.select(item)
         }
         popup.setContentHuggingPriority(.required, for: .horizontal)
+        popup.widthAnchor.constraint(lessThanOrEqualToConstant: 176).isActive = true
+        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(popup)
-        return row
+        popup.isBordered = false
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: 12)
+        popup.setAccessibilityLabel(t("Микрофон", "Microphone"))
+        popup.toolTip = detailText
+        return SettingsWorkspaceView.row(t("Микрофон", "Microphone"), control: popup,
+            symbol: "mic.fill", color: .systemRed)
     }
 
     private func localSpeechModelSection(_ draft: ControlPanelSettingsDraft) -> NSView {
@@ -26523,12 +27749,28 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             options: SpeechModelProfile.selectable.map { ($0.shortName, $0.rawValue) },
             action: #selector(localSpeechModelChanged(_:))
         ))
+        if draft.speechModelProfile.isParakeet {
+            let toggle = NSSwitch()
+            toggle.target = self
+            toggle.action = #selector(toggleRecognizeWhileRecording(_:))
+            toggle.state = draft.recognizeWhileRecording ? .on : .off
+            toggle.identifier = NSUserInterfaceItemIdentifier("settings.recognizeWhileRecording")
+            let title = t("Распознавать во время записи", "Recognize while recording")
+            toggle.setAccessibilityLabel(title)
+            stack.addArrangedSubview(SettingsWorkspaceView.row(title, control: toggle,
+                detail: t("После 16 секунд. Текст вставляется в конце.", "After 16 seconds. Text is inserted once at the end.")))
+        }
         if draft.speechModelProfile.isExperimental {
             let profile = draft.speechModelProfile
             let detail: String
             switch profile {
-            case .whisperLargeV3: detail = t("Около 3 ГБ · MLX / GPU · многоязычная", "About 3 GB · MLX / GPU · multilingual")
-            case .whisperTurbo: detail = t("Около 1,6 ГБ · MLX / GPU · многоязычная", "About 1.6 GB · MLX / GPU · multilingual")
+            case .parakeetUltra: detail = t("632 МБ · Core ML · многоязычная", "632 MB · Core ML · multilingual")
+            case .whisperLargeV3: detail = profile.isNativeWhisper
+                ? t("3,09 ГБ · WhisperKit / Core ML · многоязычная", "3.09 GB · WhisperKit / Core ML · multilingual")
+                : t("Около 3 ГБ · MLX / GPU · многоязычная", "About 3 GB · MLX / GPU · multilingual")
+            case .whisperTurbo: detail = profile.isNativeWhisper
+                ? t("636 МБ · WhisperKit / Core ML · многоязычная", "636 MB · WhisperKit / Core ML · multilingual")
+                : t("Около 1,6 ГБ · MLX / GPU · многоязычная", "About 1.6 GB · MLX / GPU · multilingual")
             case .qwenSmall: detail = t("Около 1 ГБ · MLX / GPU · русский и другие языки", "About 1 GB · MLX / GPU · Russian and other languages")
             case .qwenLarge: detail = t("Около 2,5 ГБ · MLX / GPU · русский и другие языки", "About 2.5 GB · MLX / GPU · Russian and other languages")
             default: detail = t("Около 1 ГБ · CPU · русский язык", "About 1 GB · CPU · Russian")
@@ -26536,14 +27778,21 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             let row = NSStackView()
             row.orientation = .horizontal
             row.spacing = 10
-            row.addArrangedSubview(panelLabel(detail, size: 11.5, color: .secondaryLabelColor))
+            let modelDetail = panelLabel(detail, size: 11.5, color: .secondaryLabelColor)
+            modelDetail.maximumNumberOfLines = 3
+            modelDetail.preferredMaxLayoutWidth = 210
+            modelDetail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            row.addArrangedSubview(modelDetail)
             row.addArrangedSubview(NSView())
             let download = panelButton(
                 localModelDownloadTitle(profile),
                 action: #selector(downloadLocalSpeechModel(_:)),
-                enabled: !localModelDownloads.isRunning && profile != settings.speechModelProfile,
-                toolTip: t("Скачать модель и отдельный Python-движок. Текущая диктовка продолжит работать.",
-                           "Download the model and a separate Python runtime. Current dictation keeps working."))
+                enabled: modelStorageActionsAvailable && profile != settings.speechModelProfile,
+                toolTip: profile.usesNativeDownload
+                    ? t("Скачать веса модели. Нативный движок уже встроен; диктовка продолжит работать.",
+                        "Download model weights. The native engine is included; current dictation keeps working.")
+                    : t("Скачать модель и отдельный Python-движок. Текущая диктовка продолжит работать.",
+                        "Download the model and a separate Python runtime. Current dictation keeps working."))
             download.identifier = NSUserInterfaceItemIdentifier(profile.rawValue)
             download.widthAnchor.constraint(equalToConstant: 140).isActive = true
             localModelDownloadButton = download
@@ -26552,7 +27801,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             if LocalSpeechPaths.isInstalled(profile) {
                 let remove = panelButton(t("Удалить модель", "Delete model"),
                     action: #selector(removeLocalSpeechModel(_:)),
-                    enabled: !localModelDownloads.isRunning && profile != settings.speechModelProfile,
+                    enabled: modelStorageActionsAvailable && profile != settings.speechModelProfile,
                     toolTip: t("Удалить скачанные файлы. Активную модель сначала нужно переключить.",
                                "Delete downloaded files. Switch away from an active model first."))
                 localModelRemoveButton = remove
@@ -26576,6 +27825,9 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         localModelStatusContainer = status
         stack.addArrangedSubview(status)
         rebuildLocalModelStatus(status)
+        for view in stack.arrangedSubviews {
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
         return stack
     }
 
@@ -26590,10 +27842,10 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             localModelStatusLabel = label
             label.maximumNumberOfLines = 0
             label.lineBreakMode = .byWordWrapping
-            label.preferredMaxLayoutWidth = 590
-            label.widthAnchor.constraint(equalToConstant: 590).isActive = true
+            label.preferredMaxLayoutWidth = 350
             label.toolTip = localModelDownloads.failure
             stack.addArrangedSubview(label)
+            label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             if localModelDownloads.failure != nil {
                 stack.addArrangedSubview(panelButton(t("Скачать обезличенные логи", "Export anonymous logs"),
                     action: #selector(exportDownloadDiagnosticsClicked(_:)), enabled: !exportingDownloadDiagnostics,
@@ -26608,8 +27860,8 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                 progress.maxValue = Double(max(1, update?.total ?? 1))
                 progress.doubleValue = Double(update?.downloaded ?? 0)
                 if progress.isIndeterminate { progress.startAnimation(nil) }
-                progress.widthAnchor.constraint(equalToConstant: 590).isActive = true
                 stack.addArrangedSubview(progress)
+                progress.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                 if !localModelDownloads.removing {
                     stack.addArrangedSubview(panelButton(localModelDownloads.isCancelling ? t("Отменяю…", "Cancelling…") : t("Отменить загрузку", "Cancel download"),
                                                          action: #selector(cancelLocalSpeechDownload(_:)),
@@ -26620,9 +27872,51 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     #if DEBUG
+    static func testModelStartupControls() throws {
+        let suite = "com.local.superdictate.model-controls-test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        let downloads = LocalModelDownloads { _, _, _ in }
+        defer { downloads.cancel() }
+        let controller = AppInterfaceController(downloads: downloads, settings: settings)
+        controller.settingsSection = .dictation
+        controller.settingsDraft = ControlPanelSettingsDraft(settings: settings)
+        controller.settingsDraft?.speechModelProfile = .whisperTurbo
+        var runtime = AgentRuntimeState(status: "needs_permissions", detail: "Preparing model",
+            updatedAt: 1, pid: 1, isReady: false, isRecording: false, isTranscribing: false,
+            speechModelReady: false, missingPermissions: ["Microphone"], hotkeyName: "⌥",
+            triggerMode: "hold", isPreparing: true)
+        controller.runtimeStateProvider = { runtime }
+        let button = NSButton()
+        button.identifier = NSUserInterfaceItemIdentifier(SpeechModelProfile.whisperTurbo.rawValue)
+        let remove = NSButton()
+        controller.localModelDownloadButton = button
+        controller.localModelRemoveButton = remove
+        controller.refresh()
+        guard !button.isEnabled, !remove.isEnabled else {
+            throw localSpeechError("Model storage controls must reflect preparation immediately")
+        }
+        controller.downloadLocalSpeechModel(button)
+        controller.removeLocalSpeechModel(button)
+        guard !downloads.isRunning, !downloads.removing else {
+            throw localSpeechError("Model storage changed while the runtime was preparing")
+        }
+        runtime.isPreparing = false
+        controller.refresh()
+        guard button.isEnabled, remove.isEnabled else {
+            throw localSpeechError("Model controls did not unlock without rebuilding the settings form")
+        }
+        controller.downloadLocalSpeechModel(button)
+        guard downloads.isRunning, downloads.profile == .whisperTurbo else {
+            throw localSpeechError("Model download did not become available after preparation")
+        }
+    }
+
     static func testPermissionRecoveryUI() throws {
         _ = NSApplication.shared
-        let controller = SuperDictateControlPanelApp()
+        let controller = AppInterfaceController()
+        controller.settingsSection = .general
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
         }
@@ -26631,39 +27925,50 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                 $0.action == #selector(resetPermissionsClicked(_:))
             }
         }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 450),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        controller.window = window
-        controller.refresh(force: true)
-        guard let content = window.contentView, let button = resetButtons(content).first,
-              resetButtons(content).count == 1, button.target === controller else {
-            throw localSpeechError("Permission reset must be on the main panel")
-        }
+        controller.settingsWindow = window
+        controller.settingsDraft = ControlPanelSettingsDraft(settings: controller.settings)
+        window.contentView = controller.makeSettingsContentView()
+        guard let content = window.contentView else { throw localSpeechError("Settings content is missing") }
         content.layoutSubtreeIfNeeded()
-        let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: content)
-        let hit = content.hitTest(center)
-        guard hit === button || hit?.isDescendant(of: button) == true else {
-            throw localSpeechError("Permission reset button is not reachable")
+        if AppDistribution.isAppStore {
+            guard resetButtons(content).isEmpty else { throw localSpeechError("Store settings must not invoke tccutil") }
+        } else {
+            guard let button = resetButtons(content).first, resetButtons(content).count == 1,
+                  button.target === controller else { throw localSpeechError("Permission reset must be in settings") }
+            button.scrollToVisible(button.bounds)
+            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: content)
+            let hit = content.hitTest(center)
+            guard hit === button || hit?.isDescendant(of: button) == true else {
+                throw localSpeechError("Permission reset button is not reachable")
+            }
         }
-        guard let export = descendants(content).compactMap({ $0 as? NSButton }).first(where: {
+        controller.selectSettingsSection(.about)
+        guard let aboutContent = window.contentView else { throw localSpeechError("About settings are missing") }
+        aboutContent.layoutSubtreeIfNeeded()
+        guard let export = descendants(aboutContent).compactMap({ $0 as? NSButton }).first(where: {
             $0.action == #selector(exportDownloadDiagnosticsClicked(_:))
         }), export.isEnabled, export.target === controller else {
-            throw localSpeechError("Anonymous diagnostic export is missing from main panel")
+            throw localSpeechError("Anonymous diagnostic export is missing from settings")
         }
-        let exportCenter = export.convert(NSPoint(x: export.bounds.midX, y: export.bounds.midY), to: content)
-        let exportHit = content.hitTest(exportCenter)
-        guard content.bounds.contains(exportCenter), exportHit === export || exportHit?.isDescendant(of: export) == true else {
+        export.scrollToVisible(export.bounds)
+        let exportCenter = export.convert(NSPoint(x: export.bounds.midX, y: export.bounds.midY), to: aboutContent)
+        let exportHit = aboutContent.hitTest(exportCenter)
+        guard aboutContent.bounds.contains(exportCenter), exportHit === export || exportHit?.isDescendant(of: export) == true else {
             throw localSpeechError("Anonymous export button is clipped or not clickable")
         }
         controller.settingsDraft = ControlPanelSettingsDraft(settings: controller.settings)
-        guard resetButtons(controller.makeSettingsContentView()).isEmpty else {
-            throw localSpeechError("Duplicate reset button in settings")
+        guard resetButtons(controller.makeDiagnosticContentView()).isEmpty else {
+            throw localSpeechError("Permission reset must stay out of the history panel")
         }
         controller.resettingPermissions = true
         controller.serviceOperation = .restarting
-        guard resetButtons(controller.compactPermissionsCard()).first?.isEnabled == false,
-              controller.applicationShouldTerminate(NSApp) == .terminateCancel else {
+        let resetDisabled = AppDistribution.isAppStore
+            ? resetButtons(controller.compactPermissionsCard()).isEmpty
+            : resetButtons(controller.compactPermissionsCard()).first?.isEnabled == false
+        guard resetDisabled, controller.applicationShouldTerminate(NSApp) == .terminateCancel else {
             throw localSpeechError("Reset must prevent concurrent recovery and premature exit")
         }
         controller.resettingPermissions = false
@@ -26689,8 +27994,9 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                 try await Task.sleep(for: .milliseconds(20))
                 throw localSpeechError("fixture technical details", category: category)
             }
-            let controller = SuperDictateControlPanelApp(downloads: downloads)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 700),
+            let controller = AppInterfaceController(downloads: downloads)
+            controller.settingsSection = .dictation
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             controller.settingsWindow = window
@@ -26730,9 +28036,10 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             receive(LocalSpeechMessage(phase: "runtime-packages"))
             try await Task.sleep(for: .seconds(30))
         }
-        let controller = SuperDictateControlPanelApp(downloads: downloads)
+        let controller = AppInterfaceController(downloads: downloads)
+        controller.settingsSection = .dictation
         func makeWindow() -> NSWindow {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 600),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             controller.settingsWindow = window
@@ -26747,6 +28054,12 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         guard let button = controller.localModelDownloadButton else { throw localSpeechError("No download button") }
         button.performClick(nil)
         defer { downloads.cancel() }
+        controller.selectSettingsSection(.general)
+        let generalForm = first.contentView
+        controller.updateLocalModelDownloadStatus()
+        guard first.contentView === generalForm else { throw localSpeechError("Background download replaced another settings page") }
+        controller.selectSettingsSection(.dictation)
+        guard controller.localModelProgress?.window === first else { throw localSpeechError("Model progress did not return with its page") }
         controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: first))
         guard downloads.isRunning, controller.settingsWindow == nil else {
             throw localSpeechError("Closing settings cancelled download")
@@ -26779,11 +28092,19 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private static func testLocalModelDownloadHitTarget(_ profile: SpeechModelProfile, clearDraft: Bool = false) throws {
-        let controller = SuperDictateControlPanelApp()
+        let downloads = LocalModelDownloads { _, _, receive in
+            receive(LocalSpeechMessage(phase: "runtime-packages"))
+            try await Task.sleep(for: .seconds(30))
+        }
+        let suite = "com.local.superdictate.model-controls.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = AppInterfaceController(downloads: downloads, settings: Settings(defaults: defaults))
+        controller.settingsSection = .dictation
         var draft = ControlPanelSettingsDraft(settings: controller.settings)
         draft.speechModelProfile = .productionDefault
         controller.settingsDraft = draft
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 700),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 430, height: 440),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         controller.settingsWindow = window
@@ -26805,9 +28126,23 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             throw localSpeechError("Model selection did not update the settings draft")
         }
         currentContent.layoutSubtreeIfNeeded()
+        let reuseControl = descendants(currentContent).compactMap { $0 as? NSSwitch }.first {
+            $0.identifier?.rawValue == "settings.recognizeWhileRecording"
+        }
+        guard (reuseControl != nil) == profile.isParakeet else { throw localSpeechError("Wrong cache toggle visibility") }
+        if let reuseControl {
+            reuseControl.state = .on
+            guard reuseControl.sendAction(reuseControl.action, to: reuseControl.target),
+                  controller.settingsDraft?.recognizeWhileRecording == true,
+                  !controller.settings.recognizeWhileRecording else {
+                throw localSpeechError("Cache selection must stay in the draft until saved")
+            }
+        }
         guard let button = descendants(currentContent).compactMap({ $0 as? NSButton }).first(where: {
             $0.action == #selector(downloadLocalSpeechModel(_:))
         }) else { throw localSpeechError("Download button missing") }
+        button.scrollToVisible(button.bounds)
+        currentContent.layoutSubtreeIfNeeded()
         let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: currentContent)
         let hit = currentContent.hitTest(center)
         print("\(profile.rawValue): download bounds: \(button.bounds), center: \(center), hit: \(String(describing: hit))")
@@ -26830,6 +28165,8 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             throw localSpeechError("Download click did not display progress and cancel controls")
         }
         currentContent.layoutSubtreeIfNeeded()
+        cancel.scrollToVisible(cancel.bounds)
+        currentContent.layoutSubtreeIfNeeded()
         let cancelCenter = cancel.convert(NSPoint(x: cancel.bounds.midX, y: cancel.bounds.midY), to: currentContent)
         let cancelHit = currentContent.hitTest(cancelCenter)
         guard currentContent.bounds.contains(cancelCenter),
@@ -26843,6 +28180,13 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
     #endif
 
+    @objc private func toggleRecognizeWhileRecording(_ sender: NSSwitch) {
+        var draft = settingsDraft ?? ControlPanelSettingsDraft(settings: settings)
+        draft.recognizeWhileRecording = sender.state == .on
+        settingsDraft = draft
+        refreshSettingsActions()
+    }
+
     @objc private func localSpeechModelChanged(_ sender: NSPopUpButton) {
         guard let raw = sender.selectedItem?.representedObject as? String,
               let profile = SpeechModelProfile(rawValue: raw) else { return }
@@ -26853,6 +28197,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     @objc private func downloadLocalSpeechModel(_ sender: NSButton) {
+        guard modelStorageActionsAvailable else { return }
         guard let raw = sender.identifier?.rawValue,
               let profile = SpeechModelProfile(rawValue: raw), profile.isExperimental else {
             log("local model download: invalid button selection")
@@ -26873,7 +28218,8 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     @objc private func removeLocalSpeechModel(_ sender: NSButton) {
-        guard let profile = settingsDraft?.speechModelProfile, profile != settings.speechModelProfile else { return }
+        guard modelStorageActionsAvailable,
+              let profile = settingsDraft?.speechModelProfile, profile != settings.speechModelProfile else { return }
         let alert = NSAlert()
         alert.messageText = t("Удалить \(profile.shortName)?", "Delete \(profile.shortName)?")
         alert.informativeText = t("Записи и история сохранятся. Модель можно скачать заново. Готовый общий движок останется для других моделей.",
@@ -26881,6 +28227,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         alert.addButton(withTitle: t("Удалить", "Delete"))
         alert.addButton(withTitle: t("Отмена", "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard modelStorageActionsAvailable, profile != settings.speechModelProfile else { return }
         localModelDownloads.onChange = { [weak self] in self?.updateLocalModelDownloadStatus() }
         localModelDownloads.remove(profile, active: settings.speechModelProfile)
     }
@@ -26974,18 +28321,24 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         return name + ": " + status + elapsed + waiting
     }
 
+    private func refreshModelStorageControls() {
+        let enabled = modelStorageActionsAvailable
+            && settingsDraft?.speechModelProfile != settings.speechModelProfile
+        localModelDownloadButton?.isEnabled = enabled
+        localModelRemoveButton?.isEnabled = enabled
+    }
+
     private func updateLocalModelDownloadStatus() {
         if localModelDownloads.preparingRuntimeOnly { refresh(force: true) }
+        guard settingsSection.tab == .dictation else { refreshSettingsActions(); return }
         // Terminal transitions also update model availability and Save validation.
         if !localModelDownloads.isRunning {
             refreshSettingsWindow()
             return
         }
         let selected = settingsDraft?.speechModelProfile
-        let enabled = !localModelDownloads.isRunning && selected != settings.speechModelProfile
-        localModelDownloadButton?.isEnabled = enabled
+        refreshModelStorageControls()
         if let selected { localModelDownloadButton?.title = localModelDownloadTitle(selected) }
-        localModelRemoveButton?.isEnabled = enabled
         if localModelDownloads.isCancelling, let stack = localModelStatusContainer {
             rebuildLocalModelStatus(stack)
             return
@@ -27015,7 +28368,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         localModelDownloads.cancel()
     }
 
-    private func menuBarVisibilityRow(_ draft: ControlPanelSettingsDraft) -> NSView {
+    private func launchAtLoginRow() -> NSView {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -27024,63 +28377,71 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 3
-        text.addArrangedSubview(panelLabel(t("Иконка в меню-баре", "Menu bar icon"),
-                                           size: 13, weight: .semibold))
-        text.addArrangedSubview(panelLabel(
-            t("Нажатие открывает панель управления.", "Click to open the control panel."),
+        text.addArrangedSubview(panelLabel(t("Запуск при входе", "Launch at login"), size: 13, weight: .semibold))
+        let approval = SMAppService.mainApp.status == .requiresApproval
+        text.addArrangedSubview(panelLabel(approval
+            ? t("Разрешите запуск в системных настройках macOS.", "Approve SuperDictate in macOS Login Items.")
+            : t("Диктовка будет доступна после входа в macOS.", "Keep dictation available after signing in to macOS."),
             size: 12, color: .secondaryLabelColor))
         let toggle = NSSwitch()
         toggle.target = self
-        toggle.action = #selector(toggleMenuBarVisibility(_:))
-        toggle.state = draft.showInMenuBar ? .on : .off
-        toggle.isEnabled = serviceOperation == nil
-        toggle.setAccessibilityLabel(t("Иконка в меню-баре", "Menu bar icon"))
-        toggle.toolTip = t("Показать иконку SuperDictate в верхней строке macOS.",
-                           "Show the SuperDictate icon in the macOS menu bar.")
-        toggle.setContentHuggingPriority(.required, for: .horizontal)
+        toggle.action = #selector(changeLaunchAtLogin(_:))
+        toggle.state = approval ? .mixed : SMAppService.mainApp.status == .enabled ? .on : .off
+        toggle.setAccessibilityLabel(t("Запуск при входе", "Launch at login"))
         row.addArrangedSubview(text)
         row.addArrangedSubview(NSView())
         row.addArrangedSubview(toggle)
         return row
     }
 
+    @objc private func changeLaunchAtLogin(_ sender: NSSwitch) {
+        do {
+            if sender.state == .off { try SMAppService.mainApp.unregister() }
+            else { try SMAppService.mainApp.register() }
+            refreshSettingsWindow()
+        } catch {
+            showError(title: t("Не удалось изменить автозапуск", "Could Not Change Launch at Login"),
+                detail: error.localizedDescription)
+            refreshSettingsWindow()
+        }
+    }
+
+    private func menuBarVisibilityRow(_ draft: ControlPanelSettingsDraft) -> NSView {
+        let toggle = NSSwitch()
+        toggle.target = self
+        toggle.action = #selector(toggleMenuBarVisibility(_:))
+        toggle.state = draft.showInMenuBar ? .on : .off
+        toggle.isEnabled = serviceOperation == nil
+        toggle.setAccessibilityLabel(t("Иконка в меню-баре", "Menu bar icon"))
+        toggle.toolTip = t("Нажатие открывает историю, правый клик — меню.",
+            "Click to open history; right-click for the menu.")
+        return SettingsWorkspaceView.row(t("Иконка в строке меню", "Menu bar icon"), control: toggle,
+            symbol: "menubar.rectangle", color: .systemBlue)
+    }
+
+    private func usageStatisticsRow(_ draft: ControlPanelSettingsDraft) -> NSView {
+        let toggle = NSSwitch()
+        toggle.target = self
+        toggle.action = #selector(toggleUsageStatistics(_:))
+        toggle.state = draft.usageStatisticsEnabled ? .on : .off
+        toggle.isEnabled = serviceOperation == nil
+        toggle.setAccessibilityLabel(t("Статистика использования", "Usage statistics"))
+        toggle.toolTip = t("При выключении подсчёт останавливается, накопленные данные сохраняются.",
+            "Turning this off stops tracking; existing totals are kept.")
+        return SettingsWorkspaceView.row(t("Статистика", "Statistics"), control: toggle,
+            detail: t("Только на этом Mac", "Only on this Mac"), symbol: "chart.bar.fill", color: .systemPurple)
+    }
+
     private func removeFinalPeriodRow(_ draft: ControlPanelSettingsDraft) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 14
-
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 3
-        text.addArrangedSubview(panelLabel(t("Убирать точку в конце", "Remove final period"),
-                                           size: 13,
-                                           weight: .semibold))
-        let detail = panelLabel(
-            t("Убирает только последнюю точку. !, ?, многоточия и точки внутри текста сохраняются.",
-              "Removes only the final period. !, ?, ellipses, and periods inside the text remain."),
-            size: 12,
-            color: .secondaryLabelColor
-        )
-        detail.maximumNumberOfLines = 2
-        detail.lineBreakMode = .byWordWrapping
-        detail.preferredMaxLayoutWidth = 500
-        text.addArrangedSubview(detail)
-
         let toggle = NSSwitch()
         toggle.target = self
         toggle.action = #selector(toggleRemoveFinalPeriod(_:))
         toggle.state = draft.removeFinalPeriod ? .on : .off
         toggle.isEnabled = serviceOperation == nil
-        toggle.toolTip = t("Убрать один символ . только в самом конце распознанного текста.",
-                           "Remove one . character only at the very end of transcribed text.")
-        toggle.setContentHuggingPriority(.required, for: .horizontal)
-
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(toggle)
-        return row
+        toggle.setAccessibilityLabel(t("Убирать точку в конце", "Remove final period"))
+        toggle.toolTip = t("Убирает только последнюю точку; остальная пунктуация сохраняется.",
+            "Removes only the final period; other punctuation is preserved.")
+        return SettingsWorkspaceView.row(t("Убирать точку в конце", "Remove final period"), control: toggle)
     }
 
     static func testRecordingVisualStyle() throws {
@@ -27093,8 +28454,9 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
         }
-        let controller = SuperDictateControlPanelApp(settings: settings)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 700),
+        let controller = AppInterfaceController(settings: settings)
+        controller.settingsSection = .appearance
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         controller.settingsWindow = window
@@ -27143,9 +28505,10 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
         }
-        let controller = SuperDictateControlPanelApp(settings: settings)
+        let controller = AppInterfaceController(settings: settings)
+        controller.settingsSection = .appearance
         controller.settingsDraft = ControlPanelSettingsDraft(settings: settings)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 700),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         controller.settingsWindow = window
@@ -27251,14 +28614,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
            let reset = row.arrangedSubviews.last as? NSButton {
             reset.isEnabled = draft.notchPalette != .standard
         }
-        guard let container = paletteActionsContainer else { return }
-        for view in container.arrangedSubviews {
-            container.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        let row = settingsActionsRow(draft: draft)
-        container.addArrangedSubview(row)
-        row.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+        refreshSettingsActions()
     }
 
     @objc private func resetNotchPalette(_ sender: NSButton) {
@@ -27268,28 +28624,17 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         refreshSettingsWindow()
     }
 
-    private func popupRow(title: String,
-                          detail: String,
-                          selectedValue: String,
-                          options: [(title: String, value: String)],
-                          action: Selector,
+    private func popupRow(title: String, detail: String, selectedValue: String,
+                          options: [(title: String, value: String)], action: Selector,
                           toolTip: String? = nil) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 14
-
-        let text = NSStackView()
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 3
-        text.addArrangedSubview(panelLabel(title, size: 13, weight: .semibold))
-        text.addArrangedSubview(panelLabel(detail, size: 12, color: .secondaryLabelColor))
-
         let popup = NSPopUpButton()
         popup.target = self
         popup.action = action
-        popup.toolTip = toolTip
+        popup.toolTip = toolTip ?? detail
+        popup.setAccessibilityLabel(title)
+        popup.isBordered = false
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: 12)
         for option in options {
             popup.addItem(withTitle: option.title)
             popup.lastItem?.representedObject = option.value
@@ -27297,18 +28642,16 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         if let item = popup.itemArray.first(where: { $0.representedObject as? String == selectedValue }) {
             popup.select(item)
         }
-        popup.setContentHuggingPriority(.required, for: .horizontal)
-        row.addArrangedSubview(text)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(popup)
-        return row
+        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        popup.widthAnchor.constraint(lessThanOrEqualToConstant: 176).isActive = true
+        return SettingsWorkspaceView.row(title, control: popup)
     }
 
     private func settingsActionsRow(draft: ControlPanelSettingsDraft) -> NSView {
-        let persisted = ControlPanelSettingsDraft(settings: settings)
+        let persisted = persistedSettingsDraft ?? ControlPanelSettingsDraft(settings: settings)
         let hasChanges = draft != persisted
         let validation = settingsValidationMessage(draft)
-        let agentState = AgentRuntimeStateStore.read()
+        let agentState = currentRuntimeState
         let dictationInProgress = agentState?.isRecording == true
             || agentState?.isTranscribing == true
         let row = NSStackView()
@@ -27317,18 +28660,18 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         row.spacing = 10
 
         let unsavedMessage = dictationInProgress
-            ? t("Завершите текущую диктовку, чтобы сохранить",
-                "Finish the current dictation before saving")
-            : t("Есть несохранённые изменения", "You have unsaved changes")
+            ? t("Завершите диктовку", "Finish dictation")
+            : t("Есть изменения", "Unsaved changes")
         let message = panelLabel(
             validation ?? (hasChanges
                 ? unsavedMessage
-                : t("Все изменения сохранены", "All changes are saved")),
+                : t("Всё сохранено", "All saved")),
             size: 11.5,
             weight: .medium,
             color: validation == nil ? .secondaryLabelColor : .systemRed
         )
         message.toolTip = validation
+        message.preferredMaxLayoutWidth = 138
         message.maximumNumberOfLines = 2
         message.lineBreakMode = .byWordWrapping
         message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -27354,6 +28697,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                 : t("Сохранить настройки. При смене модели служба ненадолго перезапустится.",
                     "Save settings. Changing the model briefly restarts the service.")
         )
+        save.controlSize = .small
         save.keyEquivalent = "\r"
         row.addArrangedSubview(save)
         return row
@@ -27364,23 +28708,12 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         if draft.speechModelProfile.isExperimental && !LocalSpeechPaths.isInstalled(draft.speechModelProfile) {
             return t("Сначала скачайте выбранную модель.", "Download the selected model first.")
         }
-        let shortcuts = draft.alternateCompletionEnabled
-            ? [draft.dictationHotkey, draft.alternateCompletionHotkey, draft.historyHotkey]
-            : [draft.dictationHotkey, draft.historyHotkey]
-        for firstIndex in shortcuts.indices {
-            for secondIndex in shortcuts.indices where secondIndex > firstIndex {
-                let first = shortcuts[firstIndex]
-                let second = shortcuts[secondIndex]
-                if hotkeysConflict(first, second) {
-                    return t("Сочетания для диктовки, завершения и истории должны отличаться.",
-                             "Dictation, finish, and history shortcuts must be different.")
-                }
-                if hotkeyIsModifierPrefix(first, of: second)
-                    || hotkeyIsModifierPrefix(second, of: first) {
-                    return t("Одна активная комбинация не должна быть частью другой.",
-                             "One active shortcut cannot be a prefix of another.")
-                }
-            }
+        if let issue = hotkeyConfigurationIssue(dictation: draft.dictationHotkey,
+                                       completion: draft.alternateCompletionHotkey,
+                                       completionEnabled: draft.alternateCompletionEnabled,
+                                       history: draft.historyHotkey,
+                                       triggerMode: draft.triggerMode) {
+            return hotkeyConfigurationMessage(issue, language: language)
         }
         switch aiCleanupConfigurationIssue(enabled: draft.aiCleanupEnabled,
                                            baseURL: draft.aiCleanupBaseURL,
@@ -27398,23 +28731,32 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private func privacyInfoView() -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        let icon = NSImageView(image: NSImage(systemSymbolName: "lock.shield.fill",
-                                              accessibilityDescription: nil) ?? NSImage())
-        icon.contentTintColor = .secondaryLabelColor
-        row.addArrangedSubview(icon)
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
         let label = panelLabel(
-            t("Аудио и распознавание остаются на Mac. Интернет нужен для первой загрузки модели, обновлений и — если включена AI-чистка — для отправки текста на выбранный вами сервер.",
-              "Audio and transcription stay on this Mac. Internet is used for the first model download, updates, and — only if AI cleanup is enabled — to send text to the endpoint you configured."),
-            size: 11.5,
-            color: .secondaryLabelColor
-        )
+            AppDistribution.isAppStore
+                ? t("Речь распознаётся на Mac. Интернет нужен для скачивания моделей; аудио и текст в облако не отправляются.",
+                    "Speech is recognized on this Mac. Internet is used to download models; audio and text are not sent to the cloud.")
+                : t("Аудио и распознавание остаются на Mac. Интернет нужен для загрузки моделей, обновлений и — если включена AI-чистка — для отправки текста на выбранный вами сервер.",
+                    "Audio and transcription stay on this Mac. Internet is used for model downloads, updates, and — only if AI cleanup is enabled — to send text to the endpoint you configured."),
+            size: 12, color: .secondaryLabelColor)
         label.preferredMaxLayoutWidth = 600
-        row.addArrangedSubview(label)
-        return row
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        stack.addArrangedSubview(label)
+        label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        let policy = NSButton(title: t("Политика конфиденциальности", "Privacy policy"),
+            target: self, action: #selector(showPrivacyPolicy(_:)))
+        policy.isBordered = false
+        policy.contentTintColor = .linkColor
+        policy.font = .systemFont(ofSize: 12)
+        stack.addArrangedSubview(policy)
+        return stack
+    }
+
+    @objc private func showPrivacyPolicy(_ sender: NSButton) {
+        PrivacyPolicyController.shared.show(language: language)
     }
 
     private func panelLabel(_ text: String,
@@ -27726,6 +29068,10 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             return t("Запись голоса только во время активной диктовки.",
                      "Lets the service hear your voice while dictation is active.")
         case .accessibility:
+            if !AppDistribution.allowsFocusedFieldAccess {
+                return t("Вставка текста в активное приложение через события клавиатуры.",
+                         "Inserts text into the focused app using keyboard events.")
+            }
             return t("Поиск активного поля и вставка готового текста.",
                      "Lets the service find the active field and insert text.")
         case .inputMonitoring:
@@ -27767,65 +29113,16 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     private func beginServiceOperation(_ operation: ControlPanelServiceOperation) {
-        guard serviceOperation == nil else { return }
-        serviceOperation = operation
-        lastRenderFingerprint = ""
-        refresh(force: true)
-        let operationStartedAt = Date().timeIntervalSince1970
-
-        Task { [weak self] in
-            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
-                do {
-                    switch operation {
-                    case .starting:
-                        try SuperDictateAgentService.installAndStart()
-                    case .restarting:
-                        try SuperDictateAgentService.restart()
-                    case .stopping:
-                        SuperDictateAgentService.stop()
-                    }
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }.value
-
-            guard let self else { return }
-            if failure == nil {
-                await self.waitForServiceResult(operation: operation, startedAt: operationStartedAt)
-            }
-            self.serviceOperation = nil
-            self.lastRenderFingerprint = ""
-            self.refresh(force: true)
-            if let failure {
-                self.showError(
-                    title: self.t("Не удалось изменить состояние службы", "Service operation failed"),
-                    detail: failure
-                )
-            }
-        }
-    }
-
-    private func waitForServiceResult(operation: ControlPanelServiceOperation,
-                                      startedAt: TimeInterval) async {
-        for _ in 0..<80 {
-            let state = AgentRuntimeStateStore.read()
-            if operation == .stopping {
-                if state?.status == "stopped" { return }
-            } else if let state,
-                      state.updatedAt >= startedAt,
-                      ["ready", "error", "needs_permissions"].contains(state.status) {
-                return
-            }
-            try? await Task.sleep(nanoseconds: 250_000_000)
-        }
+        requestHistoryService(operation == .stopping ? "pause" : operation == .starting ? "resume" : "restart")
     }
 
     @objc private func updateButtonClicked(_ sender: NSButton) {
         switch updateState {
         case .available(let release):
             beginInAppUpdate(for: release)
-        case .checking, .preparing:
+        case .checking:
+            if updateTask == nil { checkForUpdates() }
+        case .preparing:
             return
         case .upToDate, .failed:
             checkForUpdates()
@@ -27839,7 +29136,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     @objc private func restartAgentClicked(_ sender: NSButton) {
-        guard AgentRuntimeStateStore.read()?.status != "starting" else {
+        guard currentRuntimeState?.status != "starting" else {
             refresh(force: true)
             return
         }
@@ -27877,16 +29174,24 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         )
 
         let settingsWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: contentHeight),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 430, height: contentHeight),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         settingsWindow.title = t("Настройки SuperDictate", "SuperDictate Settings")
-        settingsWindow.contentMinSize = NSSize(width: 680, height: contentHeight)
-        settingsWindow.contentMaxSize = NSSize(width: 680, height: contentHeight)
+        settingsWindow.contentMinSize = NSSize(width: 430, height: contentHeight)
+        settingsWindow.contentMaxSize = NSSize(width: 430, height: contentHeight)
+        settingsWindow.titleVisibility = .hidden
+        settingsWindow.titlebarAppearsTransparent = true
+        settingsWindow.backgroundColor = .clear
+        settingsWindow.isOpaque = false
+        settingsWindow.hasShadow = true
+        settingsWindow.isMovableByWindowBackground = true
+        settingsWindow.animationBehavior = .documentWindow
         settingsWindow.isReleasedWhenClosed = false
         settingsWindow.delegate = self
+        self.settingsWindow = settingsWindow
         settingsWindow.contentView = makeSettingsContentView()
         if let mainWindow = window, let visibleFrame {
             let mainFrame = mainWindow.frame
@@ -27902,7 +29207,6 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         } else {
             settingsWindow.center()
         }
-        self.settingsWindow = settingsWindow
         settingsWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -27914,7 +29218,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             hotkeyRecorder.present(relativeTo: settingsWindow)
             return
         }
-        let state = AgentRuntimeStateStore.read()
+        let state = currentRuntimeState
         if state?.isRecording == true || state?.isTranscribing == true {
             showError(
                 title: t("Сначала завершите диктовку", "Finish Dictation First"),
@@ -27923,7 +29227,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             )
             return
         }
-        if SuperDictateAgentService.isAgentRunning(), state?.isReady != true {
+        if state?.pid ?? 0 > 0, state?.isReady != true, state?.status != "paused" {
             showError(
                 title: t("Служба ещё запускается", "Service Is Still Starting"),
                 detail: t("Дождитесь статуса «Работает» и попробуйте изменить сочетание ещё раз.",
@@ -27932,12 +29236,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             return
         }
 
-        DistributedNotificationCenter.default().postNotificationName(
-            HOTKEY_CAPTURE_BEGIN_NOTIFICATION,
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        NotificationCenter.default.post(name: HOTKEY_CAPTURE_BEGIN_NOTIFICATION, object: nil)
         let recorderTitle: String
         switch kind {
         case .dictation:
@@ -27949,19 +29248,16 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         }
         let recorder = HotkeyRecorderController(language: language,
                                                 titleOverride: recorderTitle) { [weak self] selected in
-            DistributedNotificationCenter.default().postNotificationName(
-                HOTKEY_CAPTURE_END_NOTIFICATION,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
+            NotificationCenter.default.post(name: HOTKEY_CAPTURE_END_NOTIFICATION, object: nil)
             guard let self else { return }
             self.hotkeyRecorder = nil
             guard let selected else { return }
             var draft = self.settingsDraft ?? ControlPanelSettingsDraft(settings: self.settings)
             switch kind {
             case .dictation: draft.dictationHotkey = selected
-            case .alternateCompletion: draft.alternateCompletionHotkey = selected
+            case .alternateCompletion:
+                draft.alternateCompletionHotkey = selected
+                draft.alternateCompletionEnabled = true
             case .history: draft.historyHotkey = selected
             }
             self.settingsDraft = draft
@@ -27977,14 +29273,37 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     @objc private func selectInterfaceLanguage(_ sender: NSSegmentedControl) {
         settings.interfaceLanguage = sender.selectedSegment == 1 ? .english : .russian
         _ = settings.refreshFromDisk()
-        DistributedNotificationCenter.default().postNotificationName(
-            SETTINGS_CHANGED_NOTIFICATION,
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        NotificationCenter.default.post(name: SETTINGS_CHANGED_NOTIFICATION, object: nil)
         lastRenderFingerprint = ""
         refresh(force: true)
+        refreshSettingsWindow()
+    }
+
+
+    @objc private func selectRecordingTriggerMode(_ sender: NSSegmentedControl) {
+        var draft = settingsDraft ?? ControlPanelSettingsDraft(settings: settings)
+        draft.triggerMode = sender.selectedSegment == 1 ? .hold : .toggle
+        settingsDraft = draft
+        refreshSettingsWindow()
+    }
+
+    @objc private func togglePrimaryCompletionEnter(_ sender: NSSwitch) {
+        var draft = settingsDraft ?? ControlPanelSettingsDraft(settings: settings)
+        draft.primaryCompletionBehavior = sender.state == .on ? .insertAndEnter : .insert
+        settingsDraft = draft
+        refreshSettingsWindow()
+    }
+
+    @objc private func selectAlternateCompletionMode(_ sender: NSPopUpButton) {
+        guard let choice = sender.selectedItem?.representedObject as? String else { return }
+        if choice == "edit" {
+            recordDictationShortcutClicked(sender)
+            refreshSettingsWindow()
+            return
+        }
+        var draft = settingsDraft ?? ControlPanelSettingsDraft(settings: settings)
+        draft.alternateCompletionEnabled = choice != "disabled"
+        settingsDraft = draft
         refreshSettingsWindow()
     }
 
@@ -28072,10 +29391,19 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
                 guard response == .OK,
                       let self,
                       let selected = panel.url else { return }
-                var next = self.settingsDraft ?? ControlPanelSettingsDraft(settings: self.settings)
-                next.audioFileTranscriptionOutputDirectory = selected.standardizedFileURL.path
-                self.settingsDraft = next
-                self.refreshSettingsWindow()
+                let access = ScopedFileAccess(selectedURL: selected)
+                defer { withExtendedLifetime(access) {} }
+                do {
+                    let bookmark = AppDistribution.isAppStore ? try ScopedFileAccess.bookmark(for: access.url) : nil
+                    var next = self.settingsDraft ?? ControlPanelSettingsDraft(settings: self.settings)
+                    next.audioFileTranscriptionOutputDirectory = access.url.path
+                    next.audioFileOutputBookmark = bookmark
+                    self.settingsDraft = next
+                    self.refreshSettingsWindow()
+                } catch {
+                    self.showError(title: self.t("Нет доступа к папке", "Folder Access Failed"),
+                        detail: error.localizedDescription)
+                }
             }
         }
     }
@@ -28112,8 +29440,16 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         refreshSettingsWindow()
     }
 
+    @objc private func toggleUsageStatistics(_ sender: NSSwitch) {
+        var draft = settingsDraft ?? ControlPanelSettingsDraft(settings: settings)
+        draft.usageStatisticsEnabled = sender.state == .on
+        settingsDraft = draft
+        refreshSettingsWindow()
+    }
+
     @objc private func discardSettingsClicked(_ sender: NSButton) {
-        settingsDraft = ControlPanelSettingsDraft(settings: settings)
+        persistedSettingsDraft = ControlPanelSettingsDraft(settings: settings)
+        settingsDraft = persistedSettingsDraft
         pendingAIKey = ""
         refreshSettingsWindow(captureFields: false)
     }
@@ -28165,16 +29501,12 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
             pendingAIKey = ""
             // Without a key every dictation would fail with noAPIKey — turn the feature off.
             settings.aiCleanupEnabled = false
+            persistedSettingsDraft?.aiCleanupEnabled = false
             if var draft = settingsDraft {
                 draft.aiCleanupEnabled = false
                 settingsDraft = draft
             }
-            DistributedNotificationCenter.default().postNotificationName(
-                SETTINGS_CHANGED_NOTIFICATION,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
+            NotificationCenter.default.post(name: SETTINGS_CHANGED_NOTIFICATION, object: nil)
             refreshSettingsWindow(captureFields: false)
         } catch {
             showError(
@@ -28250,7 +29582,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         captureAISettingsFields()
         guard let draft = settingsDraft,
               settingsValidationMessage(draft) == nil else { return }
-        let agentState = AgentRuntimeStateStore.read()
+        let agentState = currentRuntimeState
         guard agentState?.isRecording != true,
               agentState?.isTranscribing != true else {
             showError(
@@ -28262,6 +29594,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         }
         settings.setConfiguredHotkey(draft.dictationHotkey)
         settings.speechModelProfile = draft.speechModelProfile
+        settings.recognizeWhileRecording = draft.recognizeWhileRecording
         settings.triggerMode = draft.triggerMode
         settings.setConfiguredEnterHotkey(draft.alternateCompletionHotkey)
         settings.setConfiguredHistoryHotkey(draft.historyHotkey)
@@ -28273,6 +29606,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         settings.aiCleanupModel = draft.aiCleanupModel
         settings.inputDevice = draft.inputDevicePreference
         settings.audioFileTranscriptionOutputDirectory = draft.audioFileTranscriptionOutputDirectory
+        settings.audioFileOutputBookmark = draft.audioFileOutputBookmark
         settings.removeFinalPeriod = draft.removeFinalPeriod
         settings.recordingHUDVisualStyle = draft.visualStyle
         settings.notchGlowPalette = draft.notchPalette
@@ -28281,18 +29615,27 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         settings.recordingHUDBackgroundStyle = draft.backgroundStyle
         settings.recordingHUDSize = draft.hudSize
         settings.showInMenuBar = draft.showInMenuBar
+        settings.usageStatisticsEnabled = draft.usageStatisticsEnabled
         settings.agentEnabled = true
         _ = settings.refreshFromDisk()
         settingsDraft = ControlPanelSettingsDraft(settings: settings)
-        DistributedNotificationCenter.default().postNotificationName(
-            SETTINGS_CHANGED_NOTIFICATION,
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        persistedSettingsDraft = settingsDraft
+        NotificationCenter.default.post(name: SETTINGS_CHANGED_NOTIFICATION, object: nil)
         lastRenderFingerprint = ""
         refresh(force: true)
         settingsWindow?.performClose(sender)
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField,
+              field === aiBaseURLField || field === aiModelField || field === aiKeyField else { return }
+        captureAISettingsFields()
+        refreshSettingsActions()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard notification.object as? NSWindow === settingsWindow, settingsSection.tab == .general else { return }
+        refreshSettingsWindow()
     }
 
     private func captureAISettingsFields() {
@@ -28311,9 +29654,9 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         settingsDraft = draft
     }
 
-    private func refreshSettingsWindow(captureFields: Bool = true) {
+    private func refreshSettingsWindow(captureFields: Bool = true, restoreOffset: CGFloat? = nil) {
         guard let settingsWindow else { return }
-        let previousOffset = settingsScrollView?.contentView.bounds.origin.y ?? 0
+        let previousOffset = restoreOffset ?? settingsScrollView?.contentView.bounds.origin.y ?? 0
         if captureFields {
             captureAISettingsFields()
         }
@@ -28328,8 +29671,9 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
     }
 
     @objc private func resetPermissionsClicked(_ sender: NSButton) {
+        guard !AppDistribution.isAppStore else { return }
         guard serviceOperation == nil, !resettingPermissions, !localModelDownloads.isRunning else { return }
-        let runtime = AgentRuntimeStateStore.read()
+        let runtime = currentRuntimeState
         guard runtime?.isRecording != true,
               runtime?.isTranscribing != true else {
             showError(
@@ -28352,7 +29696,7 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         confirmation.addButton(withTitle: t("Сбросить", "Reset"))
         guard confirmation.runModal() == .alertSecondButtonReturn else { return }
 
-        let confirmedRuntime = AgentRuntimeStateStore.read()
+        let confirmedRuntime = currentRuntimeState
         guard confirmedRuntime?.isRecording != true, confirmedRuntime?.isTranscribing != true else {
             showError(title: t("Сначала завершите диктовку", "Finish Dictation First"),
                       detail: t("Запись началась, пока было открыто подтверждение. Сброс отменён.",
@@ -28363,13 +29707,15 @@ private final class SuperDictateControlPanelApp: NSObject, NSApplicationDelegate
         resettingPermissions = true
         serviceOperation = .restarting
         refresh(force: true)
+        let wasPaused = settings.dictationPaused
+        onRuntimeAction?("pause")
         Task { @MainActor [weak self, weak sender] in
             let failures = await Task.detached(priority: .userInitiated) {
-                SuperDictateAgentService.stop()
                 return Permissions.resetAll()
             }.value
             guard let self else { return }
             sender?.isEnabled = true
+            self.settings.dictationPaused = wasPaused
             self.permissionClickCount = [:]
             // TCC checks can retain process-local state after a reset. Wait for
             // this panel to exit before launching the sole installed app again.
@@ -28443,36 +29789,897 @@ private func runAudioCaptureDiagnostic(arguments: [String]) -> Int32? {
     }
 
     let preference = arguments[1] == "default" ? "" : arguments[1]
-    let capture = AudioCapture()
-    do {
-        try capture.startRecording(inputDevicePreference: preference)
-        Thread.sleep(forTimeInterval: duration)
-        let recording = capture.endRecording()
-        capture.stopEngine()
+    return MainActor.assumeIsolated {
+        ParakeyApp.diagnoseAudioCapture(preference: preference, duration: duration)
+    }
+}
 
-        let capturedSeconds = Double(recording.samples.count) / SAMPLE_RATE
-        let peak = recording.samples.reduce(Float(0)) { max($0, abs($1)) }
-        print(
-            String(
-                format: "AUDIO CAPTURE: requested=%.2fs captured=%.3fs samples=%d peak=%.6f",
-                duration,
-                capturedSeconds,
-                recording.samples.count,
-                peak
+extension ParakeyApp {
+    static func testHotkeyDispatch() async throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let previous = NSWorkspace.shared.frontmostApplication
+        let suite = "com.local.superdictate.hotkey-dispatch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let settings = Settings(defaults: defaults)
+        settings.checkForUpdates = false
+        let owner = ParakeyApp(settings: settings)
+        owner.publishesRuntimeState = false
+        let listener = owner.hotkey
+        listener.setTriggerMode(.toggle)
+        var starts = 0
+        var releases = 0
+        var busyFeedback = 0
+        var recording = false
+        var busy = false
+        listener.onPress = { _ in starts += 1; recording = true }
+        listener.onRelease = { _ in releases += 1; recording = false }
+        listener.onRejectedBusyPress = { busyFeedback += 1 }
+        listener.isRecordingActive = { recording }
+        listener.canStartRecording = { !recording && !busy }
+        listener.onShowHistory = { owner.toggleHistoryOverlay() }
+        defer {
+            listener.stop()
+            listener.onShowHistory = nil
+            owner.closeHistoryOverlay()
+            owner.historyOverlayWindow?.orderOut(nil)
+            owner.stopHistoryOverlayDismissMonitoring()
+            owner.historyControls.shutdown()
+            defaults.removePersistentDomain(forName: suite)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { previous?.activate() }
+        }
+        func send(_ keycode: CGKeyCode, _ flags: CGEventFlags = []) {
+            _ = listener.handleTapCallback(HotkeyEventSnapshot(typeRawValue: CGEventType.flagsChanged.rawValue,
+                                                               keycode: keycode, flagsRawValue: flags.rawValue,
+                                                               isAutoRepeat: false))
+        }
+        for shiftKey: CGKeyCode in [56, RIGHT_SHIFT_KEYCODE] {
+            for commandFirst in [false, true] {
+                for commandReleasedFirst in [false, true] {
+                    for isBusy in [false, true] {
+                        busy = isBusy
+                        send(commandFirst ? RIGHT_COMMAND_KEYCODE : shiftKey, commandFirst ? .maskCommand : .maskShift)
+                        try await Task.sleep(for: .milliseconds(15))
+                        guard starts == 0, busyFeedback == 0, !owner.historyOverlayPresented else {
+                            throw localSpeechError("An incomplete history chord dispatched an action")
+                        }
+                        send(commandFirst ? shiftKey : RIGHT_COMMAND_KEYCODE, [.maskCommand, .maskShift])
+                        try await Task.sleep(for: .milliseconds(30))
+                        guard owner.historyOverlayPresented, owner.historyOverlayWindow?.isVisible == true,
+                              starts == 0, releases == 0, busyFeedback == 0, !recording else {
+                            throw localSpeechError("History callback did not open the native panel without dictation")
+                        }
+                        send(commandReleasedFirst ? RIGHT_COMMAND_KEYCODE : shiftKey,
+                             commandReleasedFirst ? .maskShift : .maskCommand)
+                        send(commandReleasedFirst ? shiftKey : RIGHT_COMMAND_KEYCODE)
+                        try await Task.sleep(for: .milliseconds(10))
+                        guard starts == 0, releases == 0, busyFeedback == 0 else {
+                            throw localSpeechError("Releasing history dispatched a recording action")
+                        }
+                        owner.closeHistoryOverlay()
+                    }
+                }
+            }
+        }
+        busy = false
+        send(RIGHT_COMMAND_KEYCODE, .maskCommand)
+        send(RIGHT_COMMAND_KEYCODE)
+        try await Task.sleep(for: .milliseconds(15))
+        guard starts == 1, recording else { throw localSpeechError("A standalone tap did not start recording once") }
+        send(RIGHT_COMMAND_KEYCODE, .maskCommand)
+        send(RIGHT_COMMAND_KEYCODE)
+        try await Task.sleep(for: .milliseconds(15))
+        guard releases == 1, !recording else { throw localSpeechError("A second standalone tap did not finish once") }
+        for mutation in 0..<8 {
+            listener.setHotkey(hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE))
+            listener.setHistoryHotkey(hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE, modifiers: .maskShift))
+            listener.setEnterHotkey(hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE, modifiers: .maskAlternate))
+            listener.setAlternateCompletionEnabled(true)
+            listener.setTriggerMode(.toggle)
+            send(RIGHT_COMMAND_KEYCODE, .maskCommand)
+            send(RIGHT_COMMAND_KEYCODE)
+            switch mutation {
+            case 0: listener.setHotkey(hotkeyChoice(forKeycode: 96))
+            case 1: listener.setHistoryHotkey(hotkeyChoice(forKeycode: 80))
+            case 2: listener.setEnterHotkey(hotkeyChoice(forKeycode: 79))
+            case 3: listener.setAlternateCompletionEnabled(false)
+            case 4: listener.setTriggerMode(.hold)
+            case 5: listener.stop()
+            default:
+                _ = listener.handleTapCallback(HotkeyEventSnapshot(
+                    typeRawValue: (mutation == 6 ? CGEventType.tapDisabledByTimeout : .tapDisabledByUserInput).rawValue,
+                    keycode: 0, flagsRawValue: 0, isAutoRepeat: false))
+            }
+            try await Task.sleep(for: .milliseconds(15))
+            guard starts == 1, !recording else { throw localSpeechError("A stale shortcut action survived a listener change") }
+        }
+        try owner.audio.verifyCaptureGraphReleased()
+        print("HOTKEY_DISPATCH native_history=true both_orders=true busy_history=true standalone_tap=true stale_actions_discarded=true microphone_untouched=true")
+    }
+
+    static func diagnoseAudioCapture(preference: String, duration: TimeInterval) -> Int32 {
+        let owner = ParakeyApp()
+        let capture = owner.audio
+        defer { capture.stopEngine() }
+        do {
+            owner.isRecording = true
+            try capture.startRecording(inputDevicePreference: preference)
+            Thread.sleep(forTimeInterval: duration)
+            owner.isRecording = false
+            owner.isBusy = true
+            let releaseStartedAt = ProcessInfo.processInfo.systemUptime
+            let recording = owner.endRecordingAndReleaseInput()
+            let releaseSeconds = ProcessInfo.processInfo.systemUptime - releaseStartedAt
+            try capture.verifyCaptureGraphReleased()
+            print(String(format: "AUDIO RELEASE milliseconds=%.1f processing=true graph_released=true",
+                         releaseSeconds * 1000))
+
+            owner.isBusy = false
+            owner.isRecording = true
+            try capture.startRecording(inputDevicePreference: preference)
+            Thread.sleep(forTimeInterval: 1)
+            let restarted = owner.endRecordingAndReleaseInput()
+            owner.isRecording = false
+            try capture.verifyCaptureGraphReleased()
+            print("AUDIO RESTART samples=\(restarted.samples.count)")
+            guard restarted.samples.count >= Int(SAMPLE_RATE*0.5) else {
+                throw localSpeechError("Microphone did not resume after releasing the capture graph")
+            }
+            print("AUDIO LIFECYCLE graph_released=true repeated_capture=true stopped_before_processing=true")
+
+            let capturedSeconds = Double(recording.samples.count) / SAMPLE_RATE
+            let peak = recording.samples.reduce(Float(0)) { max($0, abs($1)) }
+            print(
+                String(
+                    format: "AUDIO CAPTURE: requested=%.2fs captured=%.3fs samples=%d peak=%.6f",
+                    duration,
+                    capturedSeconds,
+                    recording.samples.count,
+                    peak
+                )
             )
-        )
-        return capturedSeconds >= duration * 0.75 ? EXIT_SUCCESS : EXIT_FAILURE
-    } catch {
-        capture.stopEngine()
-        fputs("AUDIO CAPTURE FAILED: \(error.localizedDescription)\n", stderr)
-        return EXIT_FAILURE
+            return capturedSeconds >= duration * 0.75 ? EXIT_SUCCESS : EXIT_FAILURE
+        } catch {
+            fputs("AUDIO CAPTURE FAILED: \(error.localizedDescription)\n", stderr)
+            return EXIT_FAILURE
+        }
     }
 }
 
 let app = NSApplication.shared
+
+extension AppInterfaceController {
+    func prepareInterface() {
+        guard !historyChecksStarted else { return }
+        historyChecksStarted = true
+        startRefreshTimer()
+        if AppDistribution.allowsSelfUpdates && settings.checkForUpdates { checkForUpdates() }
+        if AppDistribution.allowsExternalRuntime, (try? PackagedSpeechRuntime.manifest()) != nil, PackagedSpeechRuntime.python() == nil {
+            preparePackagedRuntime()
+        }
+    }
+
+    @objc private func quitApplicationClicked(_ sender: NSButton) { onQuit?() }
+
+
+    static func diagnoseHistoryControlCenter() async throws {
+        NSApp.setActivationPolicy(.accessory)
+        let controller = AppInterfaceController()
+        controller.showDiagnosticWindow()
+        guard let window = controller.window, let archive = controller.mainHistoryView else {
+            throw localSpeechError("History control center did not open")
+        }
+        archive.statusPopover.animates = false
+        archive.updatePopover.animates = false
+        defer { archive.dismissControlPopovers(); window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(200))
+        archive.update(entries: ["Давай оставим этот вариант и вернёмся к нему завтра.",
+            "Нужно проверить обновление и отправить новую сборку.",
+            "Встречу перенесли на четверг, на одиннадцать утра.",
+            "Мне нравится, как теперь выглядит история."], resetSearch: true)
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        func click(_ button: NSButton) throws {
+            guard let host = button.window, let content = host.contentView, button.isEnabled else {
+                throw localSpeechError("Missing enabled history control: \(button.tag)")
+            }
+            content.layoutSubtreeIfNeeded()
+            let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point)
+            guard hit === button || hit?.isDescendant(of: button) == true else {
+                throw localSpeechError("History control is covered: tag=\(button.tag) hit=\(String(describing: hit)) button=\(button.frame) content=\(content.frame) window=\(host.frame) point=\(point)")
+            }
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { continue }
+                NSApp.postEvent(event, atStart: false)
+            }
+            while let event = NSApp.nextEvent(matching: [.leftMouseDown, .leftMouseUp], until: Date(),
+                inMode: .default, dequeue: true) { NSApp.sendEvent(event) }
+        }
+        func click(_ view: NSView, tag: Int) throws {
+            guard let button = descendants(view).compactMap({ $0 as? NSButton }).first(where: { $0.tag == tag }) else {
+                throw localSpeechError("Missing history control: \(tag)")
+            }
+            try click(button)
+        }
+        func waitForClose(_ view: NSView) async throws {
+            let popover = view === archive.controlStatus ? archive.statusPopover : archive.updatePopover
+            for _ in 0..<100 {
+                if !popover.isShown && view.window?.isVisible != true { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw localSpeechError("History popover did not finish closing: dot_hover=\(archive.statusButton.isHovered) controls_hover=\(archive.controlStatus.isHovered)")
+        }
+        var state = HistoryControlState()
+        state.showsStatistics = true
+        state.configureShortcuts(dictation: hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE),
+                                 completion: hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE, modifiers: .maskAlternate),
+                                 triggerMode: .toggle, primaryCompletion: .insertAndEnter)
+        state.updateTitle = "Доступно обновление"
+        state.updateAction = "Обновить"
+        state.canRemind = true
+        var updateClicks = 0
+        var reminderClicks = 0
+        var restartClicks = 0
+        var permissionClicks = 0
+        archive.onControlAction = { action in
+            if action == .update { updateClicks += 1 }
+            if action == .notice { permissionClicks += 1 }
+            if action == .remind { reminderClicks += 1 }
+            if action == .restart { restartClicks += 1 }
+        }
+        archive.updateControls(state)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let initialFrame = window.frame
+        let initialList = archive.scrollView.frame
+        let initialSeparator = archive.headerSeparator.frame
+        guard archive.controlNotice.isHidden, !archive.updateButton.isHidden, !archive.statusButton.isHidden else {
+            throw localSpeechError("Update must use a toolbar icon without an inline status row")
+        }
+        guard let hover = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else {
+            throw localSpeechError("Could not prepare status hover")
+        }
+        window.makeFirstResponder(archive.searchField)
+        archive.statusPopover.animates = true
+        archive.statusButton.mouseEntered(with: hover)
+        archive.statusButton.mouseExited(with: hover)
+        try await Task.sleep(for: .milliseconds(180))
+        guard !archive.statusPopover.isShown else {
+            throw localSpeechError("Crossing the status dot briefly opened an unwanted popover")
+        }
+        archive.statusButton.mouseEntered(with: hover)
+        try await Task.sleep(for: .milliseconds(300))
+        let searchEditor = archive.searchField.currentEditor()
+        guard archive.statusPopover.isShown, !archive.statusButton.hoverDescriptionVisible,
+              NSApp.keyWindow === window, searchEditor != nil, window.firstResponder === searchEditor else {
+            throw localSpeechError("Status hover did not reveal controls while preserving search focus")
+        }
+        archive.statusButton.mouseExited(with: hover)
+        archive.controlStatus.mouseEntered(with: hover)
+        try await Task.sleep(for: .milliseconds(380))
+        guard archive.statusPopover.isShown else {
+            throw localSpeechError("Status controls closed while moving from the dot into the popover")
+        }
+        archive.controlStatus.mouseExited(with: hover)
+        try await waitForClose(archive.controlStatus)
+        guard !archive.statusPopover.isShown else {
+            throw localSpeechError("Status controls stayed open after pointer exit")
+        }
+        archive.statusButton.mouseEntered(with: hover)
+        archive.clearToolbarHover()
+        try await Task.sleep(for: .milliseconds(180))
+        guard !archive.statusPopover.isShown else {
+            throw localSpeechError("A delayed hover reopened cleared history controls")
+        }
+        archive.statusPopover.animates = false
+        try click(archive.updateButton)
+        try await Task.sleep(for: .milliseconds(200))
+        guard archive.ownsControlWindow(archive.controlUpdate.window) else {
+            throw localSpeechError("Update popover does not belong to history")
+        }
+        try click(archive.controlUpdate, tag: 6)
+        try await waitForClose(archive.controlUpdate)
+        try click(archive.updateButton)
+        try await Task.sleep(for: .milliseconds(200))
+        guard archive.ownsControlWindow(archive.controlUpdate.window) else {
+            throw localSpeechError("Update popover did not reopen for reminder")
+        }
+        try click(archive.controlUpdate, tag: 1)
+        try await waitForClose(archive.controlUpdate)
+        try click(archive.statusButton)
+        try await Task.sleep(for: .milliseconds(200))
+        guard archive.ownsControlWindow(archive.controlStatus.window) else {
+            throw localSpeechError("Status dot did not open its native popover")
+        }
+        let statusActions = descendants(archive.controlStatus).compactMap { $0 as? NSButton }
+        guard statusActions.count == 2,
+              statusActions.allSatisfy({ $0.title.isEmpty && $0.imagePosition == .imageOnly && $0.image != nil }),
+              descendants(archive.controlStatus).contains(where: { $0 is HistoryKeycapView }) else {
+            throw localSpeechError("Status must show keycaps and two compact icon actions without update checks")
+        }
+        try click(archive.controlStatus, tag: 2)
+        guard updateClicks == 1, reminderClicks == 1, restartClicks == 1 else {
+            throw localSpeechError("History controls lost native mouse clicks: update=\(updateClicks) reminder=\(reminderClicks) restart=\(restartClicks)")
+        }
+        state.notice = "Нужен доступ к микрофону"
+        state.noticeAction = "Разрешить"
+        state.canRemind = false
+        state.warning = true
+        state.busy = true
+        state.noticeIsPermission = true
+        state.health = .attention
+        archive.updateControls(state)
+        try click(archive.controlNotice, tag: 0)
+        guard permissionClicks == 1, !archive.updateButton.isHidden else {
+            throw localSpeechError("Permission strip and update icon must work together")
+        }
+        guard descendants(archive.controlStatus).compactMap({ $0 as? NSButton })
+            .filter({ $0.tag == 2 || $0.tag == 3 }).allSatisfy({ !$0.isEnabled }) else {
+            throw localSpeechError("Runtime actions must remain blocked while granting permissions during preparation")
+        }
+        state.busy = false
+        state.noticeIsPermission = false
+        state.notice = ""
+        state.recording = true
+        state.busy = true
+        state.health = .ready
+        state.status = "Запись"
+        state.configureShortcuts(dictation: hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE),
+                                 completion: hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE, modifiers: .maskAlternate),
+                                 triggerMode: .toggle, primaryCompletion: .insertAndEnter)
+        state.updateTitle = ""
+        archive.updateControls(state)
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard !archive.statusButton.isHidden, archive.controlNotice.isHidden, archive.updateButton.isHidden,
+              archive.scrollView.frame == initialList, archive.headerSeparator.frame == initialSeparator,
+              window.frame == initialFrame,
+              abs(archive.scrollView.frame.minY-6) < 1 else {
+            throw localSpeechError("Status and updates must not resize or move the history list")
+        }
+        state.recording = false
+        state.busy = true
+        archive.updateControls(state)
+        let serviceButtons = descendants(archive.controlStatus).compactMap { $0 as? NSButton }
+        guard serviceButtons.filter({ $0.tag == 2 || $0.tag == 3 }).allSatisfy({ !$0.isEnabled }) else {
+            throw localSpeechError("Service operations must be blocked during transcription")
+        }
+        if let index = CommandLine.arguments.firstIndex(of: "--export-status-previews"),
+           CommandLine.arguments.indices.contains(index + 1) {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1], isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let command = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE)
+            let alternate = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE, modifiers: .maskAlternate)
+            for variant in ["ready", "recording", "long-shortcut", "paused"] {
+                var preview = HistoryControlState()
+                preview.recording = variant == "recording"
+                preview.busy = preview.recording
+                preview.running = variant != "paused"
+                preview.health = preview.running ? .ready : .attention
+                preview.status = preview.recording ? "Запись" : (preview.running ? "Готово к диктовке" : "На паузе")
+                let shortcut = variant == "long-shortcut"
+                    ? hotkeyChoice(forKeycode: 40, modifiers: [.maskControl, .maskAlternate, .maskShift, .maskCommand, .maskSecondaryFn]) : command
+                preview.configureShortcuts(dictation: shortcut, completion: alternate,
+                                            triggerMode: .toggle, primaryCompletion: .insertAndEnter)
+                archive.updateControls(preview)
+                if !archive.statusPopover.isShown { try click(archive.statusButton) }
+                try await Task.sleep(for: .milliseconds(100))
+                archive.controlStatus.layoutSubtreeIfNeeded()
+                for key in descendants(archive.controlStatus).filter({ $0 is HistoryKeycapView }) {
+                    let frame = key.convert(key.bounds, to: archive.controlStatus)
+                    guard archive.controlStatus.bounds.insetBy(dx: -1, dy: -1).contains(frame) else {
+                        throw localSpeechError("A shortcut keycap is clipped in \(variant): \(frame)")
+                    }
+                }
+                guard let root = archive.controlStatus.window?.contentView,
+                      let bitmap = root.bitmapImageRepForCachingDisplay(in: root.bounds) else {
+                    throw localSpeechError("Could not capture the status preview")
+                }
+                root.cacheDisplay(in: root.bounds, to: bitmap)
+                guard let png = bitmap.representation(using: .png, properties: [:]) else {
+                    throw localSpeechError("Could not encode the status preview")
+                }
+                try png.write(to: directory.appendingPathComponent("\(variant).png"))
+            }
+            archive.dismissControlPopovers()
+            try await waitForClose(archive.controlStatus)
+        }
+        state.busy = false
+        state.updateTitle = "Доступно обновление"
+        state.updateAction = "Обновить"
+        state.canRemind = true
+        state.warning = false
+        archive.updateControls(state)
+        window.contentView?.layoutSubtreeIfNeeded()
+        archive.onAction?(.settings)
+        guard let settings = controller.settingsWindow, settings.isVisible else {
+            throw localSpeechError("History settings button did not open settings")
+        }
+        controller.selectSettingsSection(.privacy)
+        let privacyButtons = descendants(settings.contentView!).compactMap { $0 as? NSButton }
+        let hasPermissionReset = privacyButtons.contains(where: { $0.action == #selector(resetPermissionsClicked(_:)) })
+        guard hasPermissionReset == !AppDistribution.isAppStore,
+              privacyButtons.contains(where: { $0.action == #selector(showPrivacyPolicy(_:)) }) else {
+            throw localSpeechError("Settings lost privacy or permission recovery actions")
+        }
+        controller.selectSettingsSection(.about)
+        guard descendants(settings.contentView!).compactMap({ $0 as? NSButton }).contains(where: {
+            $0.action == #selector(exportDownloadDiagnosticsClicked(_:))
+        }) else { throw localSpeechError("Anonymous diagnostic export is missing from About settings") }
+        if AppDistribution.allowsSelfUpdates {
+            guard let host = controller.settingsUpdateHost,
+                  descendants(host).compactMap({ $0 as? NSButton }).contains(where: {
+                      $0.action == #selector(updateButtonClicked(_:)) && $0.target === controller && $0.isEnabled
+                  }) else {
+                throw localSpeechError("Manual update checks must be available in settings")
+            }
+            let originalForm = settings.contentView
+            controller.updateState = .failed("Проверка недоступна")
+            controller.refresh(force: true)
+            guard settings.contentView === originalForm,
+                  descendants(host).compactMap({ $0 as? NSButton }).contains(where: { $0.title == controller.t("Повторить", "Retry") }) else {
+                throw localSpeechError("Updating the update section must preserve the settings form")
+            }
+            let previousRuntime = controller.runtimeStateProvider
+            let busy = AgentRuntimeState(status: "recording", detail: "", updatedAt: Date().timeIntervalSince1970,
+                pid: getpid(), isReady: true, isRecording: true, isTranscribing: false,
+                speechModelReady: true, missingPermissions: [], hotkeyName: "Right Command", triggerMode: "toggle")
+            controller.runtimeStateProvider = { busy }
+            let release = GitHubRelease(tagName: "v999.0.0", version: "999.0.0", body: "", htmlURL: "")
+            controller.updateState = .available(release)
+            controller.beginInAppUpdate(for: release)
+            guard controller.updateTask == nil, controller.updateState == .available(release),
+                  controller.compactUpdatePresentation().buttonEnabled == false else {
+                throw localSpeechError("Settings must not start an application update during dictation")
+            }
+            controller.runtimeStateProvider = previousRuntime
+        }
+        settings.orderOut(nil)
+        window.makeKeyAndOrderFront(nil)
+        print("HISTORY_CONTROL_CENTER status_dot=true hover_controls=true hover_transfer=true hover_exit=true hover_cancel=true search_focus_preserved=true native_popovers=true keycaps=true compact_actions=true updates_in_settings=true update_click=true reminder_click=true permission_click=true service_click=true fixed_header=true fixed_list=true recording_status_visible=true busy_guard=true settings_route=true logs_in_settings=true window=\(window.windowNumber)")
+        fflush(stdout)
+        if CommandLine.arguments.contains("--hold") { try await Task.sleep(for: .seconds(20)) }
+    }
+
+    static func diagnoseSettings(exportDirectory: URL?) throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let suite = "com.local.superdictate.settings-diagnostic.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        settings.interfaceLanguage = .russian
+        let controller = AppInterfaceController(settings: settings)
+        var runtime = AgentRuntimeState(status: "ready", detail: "", updatedAt: Date().timeIntervalSince1970,
+            pid: getpid(), isReady: true, isRecording: false, isTranscribing: false,
+            speechModelReady: true, missingPermissions: [], hotkeyName: "Right Command", triggerMode: "toggle")
+        controller.runtimeStateProvider = { runtime }
+        controller.settingsDraft = ControlPanelSettingsDraft(settings: settings)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 430, height: 440),
+            styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        controller.settingsWindow = window
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = controller.makeSettingsContentView()
+        defer { controller.shutdown(); window.orderOut(nil); window.close() }
+        if let exportDirectory { try FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true) }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { descendants($0) } }
+        func navigate(_ section: SettingsSection) throws {
+            guard let root = window.contentView,
+                  let button = descendants(root).compactMap({ $0 as? NSButton }).first(where: {
+                      $0.identifier?.rawValue == "settings.section.\(section)"
+                  }) else { throw localSpeechError("Settings navigation is missing: \(section)") }
+            root.layoutSubtreeIfNeeded()
+            button.performClick(nil)
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard controller.settingsSection == section else { throw localSpeechError("Settings navigation did not change section") }
+        }
+        let originalFrame = window.frame
+        for section in SettingsSection.available {
+            try navigate(section)
+            guard let root = window.contentView, window.frame == originalFrame else {
+                throw localSpeechError("Switching settings changed the window size")
+            }
+            for control in descendants(root).compactMap({ $0 as? NSControl }) where !(control is NSTextField) && !(control is NSScroller) {
+                control.scrollToVisible(control.bounds)
+                root.layoutSubtreeIfNeeded()
+                let rect = control.convert(control.bounds, to: root)
+                guard rect.width > 0, rect.height > 0, root.bounds.insetBy(dx: -1, dy: -1).contains(rect) else {
+                    throw localSpeechError("Settings control is clipped in \(section): \(type(of: control)) \(rect)")
+                }
+                if control.isEnabled, control.action != nil {
+                    let hit = root.hitTest(NSPoint(x: rect.midX, y: rect.midY))
+                    guard hit === control || hit?.isDescendant(of: control) == true else {
+                        throw localSpeechError("Settings control cannot receive a click in \(section): \(type(of: control))")
+                    }
+                }
+            }
+            if let scroll = controller.settingsScrollView {
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            if let exportDirectory { try SettingsWorkspaceView.export(root, to: exportDirectory.appendingPathComponent("\(section)-ru.png")) }
+            guard root.bounds.width == 430 else { throw localSpeechError("Settings content expanded past the window") }
+        }
+        try navigate(.dictation)
+        let originalShortcut = controller.settingsDraft?.dictationHotkey
+        func recordingControl(_ identifier: String) throws -> NSControl {
+            guard let control = descendants(window.contentView!).compactMap({ $0 as? NSControl }).first(where: {
+                $0.identifier?.rawValue == identifier
+            }) else { throw localSpeechError("Recording setting is missing: \(identifier)") }
+            return control
+        }
+        let mode = try recordingControl("settings.recordingMode") as! NSSegmentedControl
+        mode.selectedSegment = 1
+        NSApp.sendAction(mode.action!, to: mode.target, from: mode)
+        guard controller.settingsDraft?.triggerMode == .hold,
+              controller.settingsDraft?.dictationHotkey == originalShortcut else {
+            throw localSpeechError("Changing recording mode must preserve the shortcut")
+        }
+        let enter = try recordingControl("settings.completionEnter") as! NSSwitch
+        enter.state = .off
+        NSApp.sendAction(enter.action!, to: enter.target, from: enter)
+        guard controller.settingsDraft?.primaryCompletionBehavior == .insert,
+              descendants(window.contentView!).compactMap({ $0 as? NSTextField }).contains(where: {
+                  $0.stringValue == "Завершить с Enter"
+              }) else { throw localSpeechError("Alternative completion did not follow the main Enter action") }
+        let alternate = try recordingControl("settings.alternateCompletion") as! NSPopUpButton
+        alternate.select(alternate.itemArray.first(where: { $0.representedObject as? String == "disabled" }))
+        NSApp.sendAction(alternate.action!, to: alternate.target, from: alternate)
+        guard controller.settingsDraft?.alternateCompletionEnabled == false,
+              (try recordingControl("settings.alternateCompletion")).isEnabled else {
+            throw localSpeechError("Alternative completion cannot be disabled and re-enabled")
+        }
+        controller.discardSettingsClicked(NSButton())
+        try navigate(.general)
+        func statisticsSwitch() throws -> NSSwitch {
+            guard let toggle = descendants(window.contentView!).compactMap({ $0 as? NSSwitch }).first(where: {
+                $0.action == #selector(toggleUsageStatistics(_:))
+            }) else { throw localSpeechError("Statistics switch is missing") }
+            return toggle
+        }
+        let toggle = try statisticsSwitch()
+        toggle.state = .on
+        NSApp.sendAction(toggle.action!, to: toggle.target, from: toggle)
+        try navigate(.appearance)
+        guard controller.settingsDraft?.usageStatisticsEnabled == true, !settings.usageStatisticsEnabled else {
+            throw localSpeechError("Navigation lost or prematurely saved a setting")
+        }
+        if AppDistribution.allowsAICleanup {
+            try navigate(.dictation)
+            controller.aiBaseURLField?.stringValue = "https://settings-fixture.example/v1"
+            controller.aiModelField?.stringValue = "fixture-model"
+            controller.aiKeyField?.stringValue = "fixture-unsaved-key"
+            try navigate(.general)
+            try navigate(.dictation)
+            guard controller.aiBaseURLField?.stringValue == "https://settings-fixture.example/v1",
+                  controller.aiModelField?.stringValue == "fixture-model",
+                  controller.aiKeyField?.stringValue == "fixture-unsaved-key" else {
+                throw localSpeechError("Navigation lost uncommitted text fields")
+            }
+        }
+        controller.discardSettingsClicked(NSButton())
+        guard controller.settingsDraft == ControlPanelSettingsDraft(settings: settings), controller.pendingAIKey.isEmpty else {
+            throw localSpeechError("Discard did not restore all settings")
+        }
+        try navigate(.general)
+        let nextToggle = try statisticsSwitch()
+        nextToggle.state = .on
+        NSApp.sendAction(nextToggle.action!, to: nextToggle.target, from: nextToggle)
+        func saveButton() throws -> NSButton {
+            guard let button = descendants(window.contentView!).compactMap({ $0 as? NSButton }).first(where: {
+                $0.action == #selector(saveSettingsClicked(_:))
+            }) else { throw localSpeechError("Save button is missing") }
+            return button
+        }
+        runtime.isRecording = true
+        controller.refresh(force: true)
+        guard try !saveButton().isEnabled else { throw localSpeechError("Save must be disabled while recording") }
+        runtime.isRecording = false
+        controller.refresh(force: true)
+        guard try saveButton().isEnabled else { throw localSpeechError("Save did not become available after recording") }
+        if let exportDirectory {
+            settings.interfaceLanguage = .english
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.contentView = NSView()
+            window.setContentSize(NSSize(width: 430, height: 440))
+            controller.refreshSettingsWindow(restoreOffset: 0)
+            try SettingsWorkspaceView.export(window.contentView!, to: exportDirectory.appendingPathComponent("general-dark-en-compact.png"))
+            try navigate(.dictation)
+            try SettingsWorkspaceView.export(window.contentView!, to: exportDirectory.appendingPathComponent("dictation-dark-en-compact.png"))
+        }
+        try saveButton().performClick(nil)
+        guard Settings(defaults: UserDefaults(suiteName: suite)!).usageStatisticsEnabled else {
+            throw localSpeechError("Settings did not survive saving and reopening")
+        }
+        print("SETTINGS navigation=true fixed_window=true controls_reachable=true recording_modes=true completion_mapping=true drafts_preserved=true text_fields_retained=true discard=true save=true busy_guard=true no_microphone=true")
+    }
+
+    fileprivate func exerciseUsageStatisticsSwitch(_ enabled: Bool) throws {
+        showHistorySettings()
+        selectSettingsSection(.general)
+        defer {
+            settingsWindow?.orderOut(nil)
+            settingsWindow?.close()
+        }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { descendants($0) } }
+        guard let content = settingsWindow?.contentView,
+              let toggle = descendants(content).compactMap({ $0 as? NSSwitch }).first(where: {
+                  $0.action == #selector(toggleUsageStatistics(_:))
+              }), toggle.state == (settings.usageStatisticsEnabled ? .on : .off),
+              settings.usageStatisticsEnabled != enabled else {
+            throw localSpeechError("The usage statistics switch does not reflect persisted settings")
+        }
+        toggle.state = enabled ? .on : .off
+        NSApp.sendAction(toggle.action!, to: toggle.target, from: toggle)
+        guard settingsDraft?.usageStatisticsEnabled == enabled, settings.usageStatisticsEnabled != enabled,
+              let updated = settingsWindow?.contentView,
+              let save = descendants(updated).compactMap({ $0 as? NSButton }).first(where: {
+                  $0.action == #selector(saveSettingsClicked(_:))
+              }), save.isEnabled else { throw localSpeechError("The switch did not remain a saveable settings draft") }
+        save.performClick(nil)
+        guard settings.usageStatisticsEnabled == enabled else { throw localSpeechError("Saving statistics settings did not persist the switch") }
+    }
+
+    func showHistorySettings() {
+        openSettingsClicked(NSButton())
+    }
+
+    func attachHistoryControls(_ archive: HistoryArchiveView) {
+        historyViews.add(archive)
+        archive.onControlAction = { [weak self] in self?.historyControlAction($0) }
+        refreshHistoryControls()
+        if !historyChecksStarted && !CommandLine.arguments.contains("--diagnose-history-controls") {
+            historyChecksStarted = true
+            startRefreshTimer()
+            if AppDistribution.allowsSelfUpdates && settings.checkForUpdates { checkForUpdates() }
+        }
+    }
+
+    fileprivate func refreshHistoryControls() {
+        guard !historyViews.allObjects.isEmpty else { return }
+        let runtime = currentRuntimeState
+        var state = HistoryControlState.runtime(runtime, language: language)
+        state.showsStatistics = settings.usageStatisticsEnabled
+        state.busy = state.busy || serviceOperation != nil
+        if serviceOperation != nil {
+            state.status = t("Изменение состояния диктовки…", "Updating dictation…")
+            state.health = .attention
+        }
+        let missing = Permission.allCases.filter { !Permissions.isGranted($0) }
+        if let permission = missing.first {
+            state.status = "Нужны разрешения"
+            state.health = .attention
+            state.warning = true
+            state.noticeIsPermission = true
+            state.noticeAction = "Разрешить"
+            switch permission {
+            case .microphone:
+                state.notice = "Нужен доступ к микрофону"
+                state.noticeSymbol = "mic.slash"
+            case .accessibility:
+                state.notice = "Нужен универсальный доступ"
+                state.noticeSymbol = "hand.raised"
+            case .inputMonitoring:
+                state.notice = "Нужно разрешение на мониторинг ввода"
+                state.noticeSymbol = "keyboard"
+            }
+        } else if showsPackagedRuntimeProgress {
+            state.status = "Подготовка распознавания"
+            state.health = .attention
+            state.notice = localModelDownloadStatus()
+            state.noticeSymbol = "arrow.down.circle"
+            if !localModelDownloads.isRunning { state.noticeAction = "Повторить" }
+        } else if runtime?.status == "starting" {
+            state.status = "Подготовка распознавания"
+            state.health = .attention
+            state.notice = "Подготавливаем распознавание"
+            state.noticeDetail = runtime?.detail ?? ""
+            state.noticeSymbol = "waveform"
+        } else if runtime?.status == "error" {
+            state.status = "Нужен перезапуск"
+            state.health = .unavailable
+            state.warning = true
+            state.notice = "Не удалось запустить диктовку"
+            state.noticeDetail = runtime?.detail ?? ""
+            state.noticeAction = "Перезапустить"
+            state.noticeSymbol = "exclamationmark.triangle"
+        }
+        if AppDistribution.allowsSelfUpdates {
+            switch updateState {
+            case .available(let release):
+                let paused = shouldSuppressUpdateForReminder(version: release.version,
+                    reminderVersion: settings.updateReminderPausedVersion,
+                    reminderUntil: settings.updateReminderPausedUntil, now: Date())
+                state.deferredUpdate = paused
+                state.updateTitle = t("Доступно обновление v\(release.version)", "Update v\(release.version) available")
+                state.updateAction = t("Обновить", "Update")
+                state.canRemind = true
+            case .preparing(_, let phase):
+                state.updateTitle = t("Подготовка обновления", "Preparing update")
+                state.updateDetail = phase
+                state.updateBusy = true
+                state.busy = true
+            case .failed(let message):
+                state.updateTitle = t("Не удалось проверить обновление", "Could not check for updates")
+                state.updateDetail = message
+                state.updateAction = t("Повторить", "Retry")
+            case .checking, .upToDate:
+                break
+            }
+        }
+        let dictation = settings.configuredHotkey
+        let completion = settings.alternateCompletionEnabled
+            && !hotkeyIsModifierPrefix(dictation, of: settings.configuredEnterHotkey)
+            ? settings.configuredEnterHotkey : nil
+        state.configureShortcuts(dictation: dictation, completion: completion,
+                                 triggerMode: settings.triggerMode,
+                                 primaryCompletion: settings.primaryCompletionBehavior)
+        for archive in historyViews.allObjects { archive.updateControls(state) }
+    }
+
+    private func historyControlAction(_ action: HistoryControlView.Action) {
+        let runtime = currentRuntimeState
+        switch action {
+        case .notice:
+            if let permission = Permission.allCases.first(where: { !Permissions.isGranted($0) }),
+               let index = Permission.allCases.firstIndex(of: permission) {
+                let button = NSButton()
+                button.tag = index
+                grantPermissionClicked(button)
+            } else if showsPackagedRuntimeProgress {
+                if !localModelDownloads.isRunning { preparePackagedRuntime() }
+            } else if runtime?.status == "error" {
+                requestHistoryService("restart")
+            } else if runtime?.isRecording != true && runtime?.isTranscribing != true {
+                updateButtonClicked(NSButton())
+            }
+        case .remind:
+            if case .available(let release) = updateState {
+                settings.updateReminderPausedVersion = release.version
+                settings.updateReminderPausedUntil = Date().addingTimeInterval(UPDATE_REMIND_LATER_SECONDS)
+            }
+            refreshHistoryControls()
+        case .update:
+            guard !stateIsBusyForUpdate(runtime), updateTask == nil else { return }
+            updateButtonClicked(NSButton())
+        case .restart:
+            requestHistoryService("restart")
+        case .stop:
+            requestHistoryService(runtime?.status == "paused" ? "resume" : "pause")
+        }
+    }
+
+    private func stateIsBusyForUpdate(_ runtime: AgentRuntimeState?) -> Bool {
+        runtime?.isRecording == true || runtime?.isTranscribing == true
+            || runtime?.isPreparingRuntime == true || serviceOperation != nil
+    }
+
+    private func requestHistoryService(_ operation: String) {
+        let state = currentRuntimeState
+        guard state?.isRecording != true, state?.isTranscribing != true, serviceOperation == nil else { return }
+        onRuntimeAction?(operation)
+        refreshHistoryControls()
+    }
+
+}
+
 let launchArguments = Array(CommandLine.arguments.dropFirst())
-if let diagnosticResult = runAudioCaptureDiagnostic(arguments: launchArguments) {
+if AppDistribution.isAppStore, launchArguments.contains(AGENT_ARGUMENT) {
+    exit(EXIT_SUCCESS)
+}
+#if DEBUG && APP_STORE
+if launchArguments.first == "--native-model-check" {
+    Task {
+        do {
+            try await NativeSpeechDiagnostic.run(launchArguments)
+            exit(EXIT_SUCCESS)
+        } catch {
+            print("NATIVE_MODEL_FAILED: \(error.localizedDescription)")
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
+    exit(EXIT_FAILURE)
+}
+#endif
+if launchArguments == ["--distribution-info"] {
+    let data = try JSONSerialization.data(withJSONObject: AppDistribution.information, options: [.sortedKeys])
+    FileHandle.standardOutput.write(data + Data("\n".utf8))
+    exit(EXIT_SUCCESS)
+} else if launchArguments.first == "--configure-agent" {
+    do {
+        try SuperDictateAgentService.writeLaunchAgentPlist()
+        exit(EXIT_SUCCESS)
+    } catch {
+        fputs("Could not configure SuperDictate startup: \(error.localizedDescription)\n", stderr)
+        exit(EXIT_FAILURE)
+    }
+} else if let diagnosticResult = runAudioCaptureDiagnostic(arguments: launchArguments) {
     exit(diagnosticResult)
+} else if launchArguments == ["--diagnose-hotkey-dispatch"] {
+    Task { @MainActor in
+        do {
+            try await ParakeyApp.testHotkeyDispatch()
+            exit(EXIT_SUCCESS)
+        } catch {
+            fputs("Hotkey dispatch diagnostic failed: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
+} else if launchArguments.first == "--diagnose-settings" {
+    Task { @MainActor in
+        do {
+            let directory = launchArguments.count == 2 ? URL(fileURLWithPath: launchArguments[1], isDirectory: true) : nil
+            try AppInterfaceController.diagnoseSettings(exportDirectory: directory)
+            exit(EXIT_SUCCESS)
+        } catch {
+            fputs("Settings diagnostic failed: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
+} else if launchArguments.first == "--diagnose-statistics" {
+    Task { @MainActor in
+        do {
+            let directory = launchArguments.count == 2 ? URL(fileURLWithPath: launchArguments[1], isDirectory: true) : nil
+            try await ParakeyApp.diagnoseStatistics(exportDirectory: directory)
+            exit(EXIT_SUCCESS)
+        } catch {
+            fputs("Statistics diagnostic failed: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
+} else if launchArguments == ["--diagnose-menu-bar"] {
+    Task { @MainActor in
+        do {
+            try await ParakeyApp.diagnoseMenuBar()
+            exit(EXIT_SUCCESS)
+        } catch {
+            fputs("Menu bar diagnostic failed: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
+} else if launchArguments.first == "--diagnose-first-run" {
+    Task { @MainActor in
+        do {
+            try await ParakeyApp.diagnoseFirstRun(hold: launchArguments.contains("--hold") ? 30 : 0,
+                previewPermissions: launchArguments.contains("--preview-permissions"),
+                liveInsertion: launchArguments.contains("--live-insertion"))
+            exit(EXIT_SUCCESS)
+        } catch {
+            fputs("First-run diagnostic failed: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
+} else if launchArguments.first == "--diagnose-history-controls" {
+    Task { @MainActor in
+        do {
+            try await AppInterfaceController.diagnoseHistoryControlCenter()
+            exit(EXIT_SUCCESS)
+        } catch {
+            fputs("History controls diagnostic failed: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
+} else if launchArguments.first == "--diagnose-spotlight-panels" {
+    Task { @MainActor in
+        do {
+            try await ParakeyApp.diagnoseSpotlightPanels(hold: launchArguments.contains("--hold") ? 30 : 0,
+                                                       recording: launchArguments.contains("--recording"))
+            exit(EXIT_SUCCESS)
+        } catch {
+            print("SPOTLIGHT_PANEL_FAILED: \(error)")
+            exit(EXIT_FAILURE)
+        }
+    }
+    app.run()
 } else if launchArguments.first == "--diagnose-notch-audio" {
     do {
         try ParakeyApp.diagnoseNotchAudio(withCue: launchArguments.contains("--cue"),
@@ -28509,6 +30716,16 @@ if let diagnosticResult = runAudioCaptureDiagnostic(arguments: launchArguments) 
         fputs("Completion cue diagnostic failed: \(error.localizedDescription)\n", stderr)
         exit(EXIT_FAILURE)
     }
+} else if launchArguments.first == "--export-top-capsule-preview" || launchArguments.first == "--export-top-edge-preview" {
+    guard launchArguments.count == 2 else { exit(EXIT_FAILURE) }
+    do {
+        try exportTopCapsulePreview(to: URL(fileURLWithPath: launchArguments[1], isDirectory: true),
+                                   fromTopEdge: launchArguments.first == "--export-top-edge-preview")
+        exit(EXIT_SUCCESS)
+    } catch {
+        fputs("Top capsule preview failed: \(error.localizedDescription)\n", stderr)
+        exit(EXIT_FAILURE)
+    }
 } else if launchArguments.first == "--export-notch-preview" {
     guard launchArguments.count == 2 else { exit(EXIT_FAILURE) }
     do {
@@ -28531,11 +30748,11 @@ if let diagnosticResult = runAudioCaptureDiagnostic(arguments: launchArguments) 
         fputs("HUD export failed: \(error.localizedDescription)\n", stderr)
         exit(EXIT_FAILURE)
     }
-} else if let launch = UpdateProgressLaunch(arguments: launchArguments) {
+} else if let launch = UpdateProgressLaunch(arguments: AppDistribution.isAppStore ? [] : launchArguments) {
     let delegate = UpdateProgressAppDelegate(launch: launch)
     app.delegate = delegate
     app.run()
-} else if launchArguments.contains(AGENT_ARGUMENT) {
+} else if launchArguments.contains(AGENT_ARGUMENT) || AppDistribution.isAppStore {
     let instanceLock: AgentInstanceLock
     do {
         let url = try superDictateApplicationSupportDirectory().appendingPathComponent("Agent.lock")
@@ -28560,7 +30777,23 @@ if let diagnosticResult = runAudioCaptureDiagnostic(arguments: launchArguments) 
         app.run()
     }
 } else {
-    let delegate = SuperDictateControlPanelApp()
-    app.delegate = delegate
-    app.run()
+    let command: String
+    if launchArguments.first == "--app-command", launchArguments.count == 2 {
+        command = launchArguments[1]
+    } else {
+        command = "showHistory"
+    }
+    guard AppActivation.commands.contains(command) else { exit(EXIT_FAILURE) }
+    do {
+        try SuperDictateAgentService.installAndStart()
+        guard let result = AppActivation.forward(command) else {
+            fputs("SuperDictate did not acknowledge the activation request.\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+        print(result)
+        exit(result == "busy" ? EXIT_FAILURE : EXIT_SUCCESS)
+    } catch {
+        fputs("SuperDictate could not start: \(error.localizedDescription)\n", stderr)
+        exit(EXIT_FAILURE)
+    }
 }
