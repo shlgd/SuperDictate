@@ -48,7 +48,13 @@ command -v swift >/dev/null 2>&1 || fail "Swift is missing. Run: xcode-select --
 command -v codesign >/dev/null 2>&1 || fail "codesign is missing. Run: xcode-select --install"
 
 say "Building the release app..."
-swift build -c release --package-path "$ROOT_DIR/swift"
+build_args=(-c release --package-path "$ROOT_DIR/swift")
+if [[ "${SUPERDICTATE_TINYASR:-0}" == 1 ]]; then
+    tiny_build="$ROOT_DIR/swift/.build/tinyasr"
+    bash "$ROOT_DIR/scripts/prepare-tinyasr.sh"
+    build_args+=(-Xswiftc -I -Xswiftc "$tiny_build/include" -Xlinker "$tiny_build/libtinyasr.a")
+fi
+swift build "${build_args[@]}"
 BIN_DIR="$(swift build -c release --package-path "$ROOT_DIR/swift" --show-bin-path)"
 BIN="$BIN_DIR/Parakey"
 [[ -x "$BIN" ]] || fail "The Swift build did not produce $BIN"
@@ -58,6 +64,9 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 STAGE_APP="$STAGE_DIR/SuperDictate.app"
 
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
+if [[ "${SUPERDICTATE_TINYASR:-0}" == 1 ]]; then
+    cp -R "$tiny_build/TinyASR" "$STAGE_APP/Contents/Resources/"
+fi
 cp "$BIN" "$STAGE_APP/Contents/MacOS/SuperDictate"
 cp "$ROOT_DIR/swift/Info.plist" "$STAGE_APP/Contents/Info.plist"
 cp "$ROOT_DIR/swift/Resources/parakey-menubar.png" "$STAGE_APP/Contents/Resources/"
