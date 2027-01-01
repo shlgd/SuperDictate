@@ -20,7 +20,7 @@ enum LocalSpeechPaths {
 
     static func isInstalled(_ profile: SpeechModelProfile) -> Bool {
         if profile.usesNativeDownload { return NativeSpeechModels.isInstalled(profile) }
-        guard profile.isExperimental else { return true }
+        guard profile.isExperimental, profile.tinyLanguage == nil else { return true }
         let marker = root.appendingPathComponent("models/\(profile.rawValue)/ready.json")
         guard FileManager.default.isExecutableFile(atPath: python(profile).path),
               let data = try? Data(contentsOf: marker),

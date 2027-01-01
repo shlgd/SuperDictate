@@ -479,6 +479,19 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
     case qwenSmall = "qwen_06"
     case qwenLarge = "qwen_17"
     case gigaAM = "gigaam_v3"
+    case tinyEnglish = "tinyasr_en"
+    case tinyRussian = "tinyasr_ru"
+    case tinyUkrainian = "tinyasr_uk"
+
+    var tinyLanguage: DictationLanguage? {
+        switch self {
+        case .tinyEnglish: return .english
+        case .tinyRussian: return .russian
+        case .tinyUkrainian: return .ukrainian
+        default: return nil
+        }
+    }
+
     // Deprecated production option. Kept only so old saved preferences
     // can be read and migrated back to the supported v3 model.
     case englishUnified = "english_unified"
@@ -486,7 +499,10 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
     static let productionDefault: SpeechModelProfile = .multilingualV3
 
     var isProductionSupported: Bool {
-        self != .englishUnified && (AppDistribution.allowsExternalRuntime || isNativeWhisper || !isExperimental)
+        #if !canImport(CTinyASR)
+        if tinyLanguage != nil { return false }
+        #endif
+        return self != .englishUnified && (AppDistribution.allowsExternalRuntime || isNativeWhisper || !isExperimental)
     }
 
     var productionProfile: SpeechModelProfile {
@@ -515,6 +531,9 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
         case .whisperTurbo: return "Whisper Large-v3 Turbo"
         case .qwenSmall: return "Qwen3-ASR 0.6B"
         case .qwenLarge: return "Qwen3-ASR 1.7B"
+        case .tinyEnglish: return "TinyASR · English"
+        case .tinyRussian: return "TinyASR · Русский"
+        case .tinyUkrainian: return "TinyASR · Українська"
         case .gigaAM: return "GigaAM v3 E2E"
         }
     }
@@ -522,6 +541,7 @@ enum SpeechModelProfile: String, CaseIterable, Sendable {
     var aboutModelText: String {
         if self == .parakeetUltra { return "FluidAudio · Parakeet Ultra (Core ML / ANE)" }
         if isNativeWhisper { return shortName + " · WhisperKit / Core ML · on-device" }
+        if tinyLanguage != nil { return shortName + " · local CPU" }
         if isExperimental { return shortName + " · local managed runtime" }
         switch self {
         case .multilingualV3:
@@ -984,7 +1004,7 @@ func asrTimingTooltip(_ timing: ASRTimingBreakdown?) -> String? {
     guard let timing else { return nil }
     return [
         "ASR total  \(millisecondsLabel(timing.totalSeconds))",
-        "FluidAudio  \(millisecondsLabel(timing.fluidProcessingSeconds))",
+        "Recognition  \(millisecondsLabel(timing.fluidProcessingSeconds))",
         "Decoder setup  \(millisecondsLabel(timing.decoderPreparationSeconds))",
         "Actor + framework  \(millisecondsLabel(timing.workerQueueSeconds + timing.frameworkOverheadSeconds))",
     ].joined(separator: "\n")
@@ -3100,6 +3120,11 @@ final class Settings: @unchecked Sendable {
         set { defaults.set(newValue, forKey: Self.keyShowInDock) }
     }
 
+    var historyPanelEnabled: Bool {
+        get { defaults.object(forKey: "history_panel_enabled") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "history_panel_enabled") }
+    }
+
     var showInMenuBar: Bool {
         get {
             if defaults.object(forKey: Self.keyShowInMenuBar) == nil { return true }
@@ -4571,6 +4596,7 @@ private struct HotkeyTransitionState {
         alternateCompletionEnabled: Bool = true,
         historyHotkey: HotkeyChoice = hotkeyChoice(forKeycode: RIGHT_COMMAND_KEYCODE,
                                                    modifiers: .maskShift),
+        historyEnabled: Bool = true,
         triggerMode: TriggerMode,
         isRecording: Bool,
         canStartRecording: Bool = true
@@ -4583,8 +4609,11 @@ private struct HotkeyTransitionState {
         let active = isRecording || toggleActive
         let standardResult = standardShortcutState.consume(event, shortcut: hotkey)
         let prefixHeld = standardShortcutState.isEngaged || pendingToggleFinish
-        let historyResult = historyShortcutState.consume(event, shortcut: historyHotkey,
-                                                         allowModifierContinuation: prefixHeld && hotkeyIsSameKeyPrefix(hotkey, of: historyHotkey))
+        let historySharesKey = historyEnabled && hotkeyIsSameKeyPrefix(hotkey, of: historyHotkey)
+        let historyResult = historyEnabled
+            ? historyShortcutState.consume(event, shortcut: historyHotkey,
+                                           allowModifierContinuation: prefixHeld && historySharesKey)
+            : .pass
         let enterResult = enterShortcutState.consume(event, shortcut: enterHotkey,
                                                      allowModifierContinuation: prefixHeld && hotkeyIsSameKeyPrefix(hotkey, of: enterHotkey))
         var additionalSuppression = false
@@ -4652,14 +4681,14 @@ private struct HotkeyTransitionState {
                 let completionSharesKey = alternateCompletionEnabled
                     && !hotkeyIsModifierPrefix(hotkey, of: enterHotkey)
                     && hotkeyIsSameKeyPrefix(hotkey, of: enterHotkey)
-                if completionSharesKey || hotkeyIsSameKeyPrefix(hotkey, of: historyHotkey) {
+                if completionSharesKey || historySharesKey {
                     pendingToggleFinish = true
                     return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [])
                 }
                 toggleActive = false
                 return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [.release])
             }
-            if hotkeyIsSameKeyPrefix(hotkey, of: historyHotkey) {
+            if historySharesKey {
                 pendingToggleStart = true
                 return HotkeyTransitionResult(suppress: shortcutResult.suppress, actions: [])
             }
@@ -4883,8 +4912,11 @@ final class HotkeyListener {
         log("HotkeyListener: alternate completion → \(enabled ? "enabled" : "disabled")")
     }
 
-    func setHistoryHotkey(_ choice: HotkeyChoice) {
-        guard choice != historyHotkey else { return }
+    private var historyEnabled = true
+
+    func setHistoryHotkey(_ choice: HotkeyChoice, enabled: Bool = true) {
+        guard choice != historyHotkey || enabled != historyEnabled else { return }
+        historyEnabled = enabled
         historyHotkey = choice
         actionGeneration &+= 1
         transitionState.resetAll()
@@ -4918,6 +4950,7 @@ final class HotkeyListener {
                                                 enterHotkey: enterHotkey,
                                                 alternateCompletionEnabled: alternateCompletionEnabled,
                                                 historyHotkey: historyHotkey,
+                                                historyEnabled: historyEnabled,
                                                 triggerMode: triggerMode,
                                                 isRecording: isRecordingActive?() ?? false,
                                                 canStartRecording: canStartRecording?() ?? true)
@@ -6120,6 +6153,9 @@ private enum DictationWindows {
 
 private enum LoadedSpeechEngine {
     case parakeet(dictation: AsrManager, files: AsrManager)
+    #if canImport(CTinyASR)
+    case tiny(TinyASR)
+    #endif
     case experimental(LocalSpeechWorker)
     #if APP_STORE
     case nativeWhisper(NativeWhisperEngine)
@@ -6229,6 +6265,16 @@ actor TranscriptionWorker {
             log("ASR: Parakeet Ultra ready in \(millisecondsLabel(ProcessInfo.processInfo.systemUptime - start))")
             return
         }
+        #if canImport(CTinyASR)
+        if let language = profile.tinyLanguage {
+            guard let directory = Bundle.main.resourceURL?.appendingPathComponent("TinyASR")
+            else { throw CocoaError(.fileNoSuchFile) }
+            engine = .tiny(try TinyASR(directory: directory, language: language.rawValue))
+            loadedProfile = profile
+            ready = true
+            return
+        }
+        #endif
         if profile.isExperimental {
             let worker = LocalSpeechWorker(profile: profile)
             try await worker.start()
@@ -6285,6 +6331,17 @@ actor TranscriptionWorker {
         _ = await prefetch?.value
         let workerEnteredAt = ProcessInfo.processInfo.systemUptime
         switch engine {
+        #if canImport(CTinyASR)
+        case .tiny(let recognizer):
+            let text = try recognizer.transcribe(samples)
+            let elapsed = ProcessInfo.processInfo.systemUptime - workerEnteredAt
+            // Preserve the existing history schema for both engines.
+            return TranscriptionWorkerResult(
+                text: text, workerQueueSeconds: workerEnteredAt - requestedAt,
+                decoderPreparationSeconds: 0, fluidCallSeconds: elapsed,
+                fluidProcessingSeconds: elapsed
+            )
+        #endif
         case .experimental(let worker):
             let started = ProcessInfo.processInfo.systemUptime
             let text = try await worker.transcribe(samples: samples, language: language?.rawValue)
@@ -6347,6 +6404,16 @@ actor TranscriptionWorker {
         let workerEnteredAt = ProcessInfo.processInfo.systemUptime
 
         switch engine {
+        #if canImport(CTinyASR)
+        case .tiny(let recognizer):
+            let samples = try AudioConverter().resampleAudioFile(fileURL)
+            let started = ProcessInfo.processInfo.systemUptime
+            let text = try recognizer.transcribe(samples, progress: progressHandler)
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            return TranscriptionWorkerResult(text: text, workerQueueSeconds: workerEnteredAt - requestedAt,
+                                             decoderPreparationSeconds: started - workerEnteredAt,
+                                             fluidCallSeconds: elapsed, fluidProcessingSeconds: elapsed)
+        #endif
         case .experimental(let worker):
             let started = ProcessInfo.processInfo.systemUptime
             let samples = try AudioConverter().resampleAudioFile(fileURL)
@@ -11435,6 +11502,11 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard settings.showInMenuBar, owner.statusItem.isVisible else {
             throw localSpeechError("A new user must have a visible menu bar icon")
         }
+        settings.historyPanelEnabled = false
+        guard !Settings(defaults: defaults).historyPanelEnabled, settings.showInMenuBar else {
+            throw localSpeechError("History visibility must persist independently of the icon")
+        }
+        settings.historyPanelEnabled = true
         settings.showInMenuBar = false
         owner.updateMenuBarVisibility()
         guard !owner.statusItem.isVisible, !Settings(defaults: defaults).showInMenuBar else {
@@ -11815,7 +11887,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey.setHotkey(settings.configuredHotkey)
         hotkey.setEnterHotkey(settings.configuredEnterHotkey)
         hotkey.setAlternateCompletionEnabled(settings.alternateCompletionEnabled)
-        hotkey.setHistoryHotkey(settings.configuredHistoryHotkey)
+        hotkey.setHistoryHotkey(settings.configuredHistoryHotkey, enabled: settings.historyPanelEnabled)
         hotkey.setTriggerMode(settings.triggerMode)
         historyControls.prepareInterface()
         if firstRunActive {
@@ -11840,7 +11912,11 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openControlPanelFromAgent() {
-        showHistoryOverlay()
+        if settings.historyPanelEnabled || firstRunActive || audioFileTranscriptionState != nil {
+            showHistoryOverlay()
+        } else {
+            historyControls.showHistorySettings()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -11859,7 +11935,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let result: String
         switch command {
-        case "showHistory": showHistoryOverlay(); result = "shown"
+        case "showHistory": openControlPanelFromAgent(); result = "shown"
         case "hideHistory": closeHistoryOverlay(); result = "hidden"
         case "status":
             let screen = recordingHUDPanel?.screen
@@ -11982,7 +12058,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey.setHotkey(settings.configuredHotkey)
         hotkey.setEnterHotkey(settings.configuredEnterHotkey)
         hotkey.setAlternateCompletionEnabled(settings.alternateCompletionEnabled)
-        hotkey.setHistoryHotkey(settings.configuredHistoryHotkey)
+        hotkey.setHistoryHotkey(settings.configuredHistoryHotkey, enabled: settings.historyPanelEnabled)
         hotkey.setTriggerMode(settings.triggerMode)
 
         if settings.speechModelProfile != activeSpeechModelProfile || !isSpeechModelReady {
@@ -12165,7 +12241,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // an audio session so it doesn't see this.
         let attemptID = UUID()
         startupAttemptID = attemptID
-        startupTask = Task { @MainActor in
+        startupTask = Task { @MainActor [self] in
             var stage = StartupFailureStage.speechModel
             defer {
                 startupTask = nil
@@ -12193,11 +12269,12 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
                 do {
                     let warmUpTiming = try await asr.warmUp()
-                    log("ASR: CoreML warm-up completed in \(millisecondsLabel(warmUpTiming.totalSeconds))")
+                    log("ASR: \(speechModelProfile.shortName) warm-up completed in \(millisecondsLabel(warmUpTiming.totalSeconds))")
                 } catch {
+                    if speechModelProfile.tinyLanguage != nil { throw error }
                     // Model loading succeeded, so a failed best-effort warm-up
                     // must not make the dictation service unavailable.
-                    log("ASR: CoreML warm-up skipped: \(error.localizedDescription)")
+                    log("ASR: \(speechModelProfile.shortName) warm-up skipped: \(error.localizedDescription)")
                 }
                 guard !Task.isCancelled, !isTerminating else { return }
 
@@ -12886,6 +12963,9 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.toolTip = settings.interfaceLanguage == .russian
             ? "SuperDictate: открыть историю\nПравый клик — меню"
             : "SuperDictate: open history\nRight-click for menu"
+        if !settings.historyPanelEnabled {
+            statusItem.button?.toolTip = localizedText("Открыть настройки", "Open Settings", language: settings.interfaceLanguage)
+        }
         statusItem.length = NSStatusItem.squareLength
         statusItem.isVisible = settings.showInMenuBar
     }
@@ -12913,7 +12993,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let history = NSMenuItem(title: localizedText("История", "History", language: language),
                                  action: #selector(openHistoryFromMenuBar(_:)), keyEquivalent: "")
         history.target = self
-        menu.addItem(history)
+        if settings.historyPanelEnabled { menu.addItem(history) }
         let preferences = NSMenuItem(title: localizedText("Настройки", "Settings", language: language),
                                      action: #selector(showSetupFromHistoryOverlayClicked(_:)), keyEquivalent: ",")
         preferences.target = self
@@ -15973,6 +16053,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func toggleHistoryOverlay() {
+        guard settings.historyPanelEnabled else { return }
         if statisticsOverlayPresented {
             closeStatisticsOverlay()
             log("statistics overlay closed from hotkey")
@@ -16112,6 +16193,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             firstRunRefreshTimer?.invalidate()
             firstRunRefreshTimer = nil
             firstRunView = nil
+            if !settings.historyPanelEnabled { closeHistoryOverlay(); return }
             showHistoryOverlay()
             if let search = historyArchiveView?.searchField { historyOverlayWindow?.makeFirstResponder(search) }
         } else if startupTask == nil, !isRestartingAudioInput, !isSwitchingSpeechModel, !isResettingSpeechModelCache {
@@ -16875,6 +16957,7 @@ final class ParakeyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                               modelDownloadBytesPerSecond: speechModelDownloadMetrics?.bytesPerSecond,
                               modelDownloadEstimatedSecondsRemaining: speechModelDownloadMetrics?.estimatedSecondsRemaining,
                               modelDownloadProgressUpdatedAt: speechModelDownloadProgressUpdatedAt,
+                              activeSpeechModel: isSpeechModelReady ? activeSpeechModelProfile.shortName : nil,
                               isPreparing: startupTask != nil || isRestartingAudioInput
                                 || isSwitchingSpeechModel || isResettingSpeechModelCache)
         latestRuntimeState = snapshot
@@ -19906,6 +19989,17 @@ private enum ParakeySelfTest {
                 return EXIT_FAILURE
             }
         }
+        #if canImport(CTinyASR)
+        if arguments[1] == "tinyasr-file", (3...4).contains(arguments.count) {
+            return runSuite("tinyasr-file") {
+                let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                    .appendingPathComponent("swift/.build/tinyasr/TinyASR")
+                let model = try TinyASR(directory: root, language: arguments.count == 4 ? arguments[3] : "en")
+                let samples = try AudioConverter().resampleAudioFile(URL(fileURLWithPath: arguments[2]))
+                print(try model.transcribe(samples))
+            }
+        }
+        #endif
         guard arguments.count == 2 else { return fail("usage") }
 
         switch arguments[1] {
@@ -20028,6 +20122,10 @@ private enum ParakeySelfTest {
             return runSuite("audio-files", testAudioFileTranscriptionOutput)
         case "audio-input-live":
             return runSuite("audio-input-live", testLiveAudioInputEnumeration)
+        #if canImport(CTinyASR)
+        case "tinyasr":
+            return runSuite("tinyasr", testTinyASR)
+        #endif
         case "model-status":
             return runSuite("model-status", testSpeechModelStartupStatus)
         case "update-signing":
@@ -21464,7 +21562,14 @@ private enum ParakeySelfTest {
             try expect(productionSpeechModelProfile(rawValue: profile.rawValue), equals: profile,
                        "selectable local model must survive preference reload")
         }
-        try expect(SpeechModelProfile.selectable.count, equals: AppDistribution.isAppStore ? 4 : 7,
+        #if canImport(CTinyASR) && !APP_STORE
+        try expect(SpeechModelProfile.selectable.compactMap(\.tinyLanguage),
+                   equals: [.english, .russian, .ukrainian], "bundled TinyASR languages")
+        for profile in SpeechModelProfile.selectable where profile.tinyLanguage != nil {
+            try expect(LocalSpeechPaths.isInstalled(profile), equals: true, "no external runtime for TinyASR")
+        }
+        #endif
+        try expect(SpeechModelProfile.selectable.filter { $0.tinyLanguage == nil }.count, equals: AppDistribution.isAppStore ? 4 : 7,
                    "model options must match the distribution channel")
         try expect(LocalSpeechPaths.isInstalled(.multilingualV3), equals: true,
                    "Parakeet must not require the optional Python runtime")
@@ -21949,7 +22054,7 @@ private enum ParakeySelfTest {
             "history timing metadata should survive persistence"
         )
         try expect(
-            asrTimingTooltip(timing)?.contains("FluidAudio  286.0 ms"),
+            asrTimingTooltip(timing)?.contains("Recognition  286.0 ms"),
             equals: true,
             "history timing tooltip should expose FluidAudio's own processing time"
         )
@@ -23158,6 +23263,34 @@ private enum ParakeySelfTest {
             print("AUDIO SELECT: \(device.name) OK")
         }
     }
+
+    #if canImport(CTinyASR)
+    private static func testTinyASR() throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("swift/.build/tinyasr")
+        let directory = root.appendingPathComponent("TinyASR")
+        let silence = [Float](repeating: 0, count: 16000)
+        for language in ["en", "ru", "uk"] {
+            let model = try TinyASR(directory: directory, language: language)
+            try expect(try model.transcribe(silence), equals: "", "silence must stay empty")
+            guard language == "en" else { continue }
+            let audio = try AVAudioFile(forReading: root.appendingPathComponent("test.wav"))
+            let format = audio.processingFormat
+            guard format.sampleRate == SAMPLE_RATE, format.channelCount == 1,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(audio.length))
+            else { throw SelfTestFailure.failed("Expected a mono 16 kHz test file") }
+            try audio.read(into: buffer)
+            guard let channel = buffer.floatChannelData?[0] else { throw SelfTestFailure.failed("No audio") }
+            let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            let start = Date()
+            let text = try model.transcribe(samples)
+            print("TinyASR \(millisecondsLabel(Date().timeIntervalSince(start))) — \(text)")
+            try expect(text.lowercased().contains("quick brown fox"), equals: true, "recognize test phrase")
+            try expect(text.lowercased().contains("tomorrow morning"), equals: true, "flush final words")
+            try expect(try model.transcribe(silence), equals: "", "decoder must reset between recordings")
+        }
+    }
+    #endif
 
     private static func testSpeechModelStartupStatus() throws {
         try expect(
@@ -25541,6 +25674,10 @@ private enum ParakeySelfTest {
                                    modifiers: [.maskCommand, .maskShift])
         let commandShift = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskShift.rawValue
 
+        try expect(state.transition(for: event(.keyDown, keycode: 40, flags: commandShift),
+                                    hotkey: standard, historyHotkey: history, historyEnabled: false,
+                                    triggerMode: .toggle, isRecording: false),
+                   equals: .pass, "disabled history must leave the shortcut to the foreground app")
         try expect(
             state.transition(for: event(.keyDown,
                                         keycode: 40,
@@ -26191,6 +26328,7 @@ private struct ControlPanelSettingsDraft: Equatable {
     var backgroundStyle: RecordingHUDBackgroundStyle
     var hudSize: RecordingHUDSize
     var showInMenuBar: Bool
+    var historyPanelEnabled: Bool
     var usageStatisticsEnabled: Bool
 
     init(settings: Settings) {
@@ -26218,6 +26356,7 @@ private struct ControlPanelSettingsDraft: Equatable {
         backgroundStyle = settings.recordingHUDBackgroundStyle
         hudSize = settings.recordingHUDSize
         showInMenuBar = settings.showInMenuBar
+        historyPanelEnabled = settings.historyPanelEnabled
         usageStatisticsEnabled = settings.usageStatisticsEnabled
     }
 }
@@ -26577,7 +26716,7 @@ private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFi
         var sections: [NSView] = []
         switch settingsSection {
         case .general:
-            var appRows = [menuBarVisibilityRow(draft), settingsLanguageRow(), usageStatisticsRow(draft)]
+            var appRows = [menuBarVisibilityRow(draft), historyPanelRow(draft), settingsLanguageRow(), usageStatisticsRow(draft)]
             if AppDistribution.isAppStore { appRows.append(launchAtLoginRow()) }
             sections = [group(appRows, t("Приложение", "Application")),
                 group(settingsPermissionRows(), t("Разрешения macOS", "macOS permissions"))]
@@ -27214,7 +27353,7 @@ private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFi
         if running, let state {
             if ["ready", "recording", "transcribing"].contains(state.status) {
                 return (t("Работает", "Running"),
-                        t("Фоновая служба включена.", "The background service is running."),
+                        state.activeSpeechModel ?? t("Фоновая служба включена.", "The background service is running."),
                         .systemGreen)
             }
             if state.status == "starting" {
@@ -27760,7 +27899,12 @@ private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFi
             stack.addArrangedSubview(SettingsWorkspaceView.row(title, control: toggle,
                 detail: t("После 16 секунд. Текст вставляется в конце.", "After 16 seconds. Text is inserted once at the end.")))
         }
-        if draft.speechModelProfile.isExperimental {
+        if draft.speechModelProfile.tinyLanguage != nil {
+            stack.addArrangedSubview(panelLabel(
+                t("Встроенная модель · один язык за раз. Нажмите «Сохранить».",
+                  "Bundled experimental model · one language at a time. Save to switch."),
+                size: 11.5, color: .secondaryLabelColor))
+        } else if draft.speechModelProfile.isExperimental {
             let profile = draft.speechModelProfile
             let detail: String
             switch profile {
@@ -28138,6 +28282,16 @@ private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFi
                 throw localSpeechError("Cache selection must stay in the draft until saved")
             }
         }
+        if profile.tinyLanguage != nil {
+            guard controller.localModelDownloadButton == nil, controller.localModelRemoveButton == nil,
+                  let selection = controller.settingsDraft,
+                  controller.settingsValidationMessage(selection) == nil,
+                  controller.settings.speechModelProfile == .productionDefault else {
+                throw localSpeechError("Bundled TinyASR must be selectable without a download or changing the saved model")
+            }
+            print("PASS bundled model picker \(profile.rawValue)")
+            return
+        }
         guard let button = descendants(currentContent).compactMap({ $0 as? NSButton }).first(where: {
             $0.action == #selector(downloadLocalSpeechModel(_:))
         }) else { throw localSpeechError("Download button missing") }
@@ -28406,6 +28560,27 @@ private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFi
         }
     }
 
+    private func historyPanelRow(_ draft: ControlPanelSettingsDraft) -> NSView {
+        let toggle = NSSwitch()
+        toggle.target = self
+        toggle.action = #selector(toggleHistoryPanel(_:))
+        toggle.state = draft.historyPanelEnabled ? .on : .off
+        toggle.isEnabled = serviceOperation == nil
+        let title = t("Поиск по истории", "History search panel")
+        toggle.setAccessibilityLabel(title)
+        return SettingsWorkspaceView.row(title, control: toggle,
+            detail: t("Если выключено, приложение открывает настройки. Горячая клавиша истории отключена.",
+                      "When off, the app opens Settings and the history shortcut is disabled."),
+            symbol: "magnifyingglass", color: .systemIndigo)
+    }
+
+    @objc private func toggleHistoryPanel(_ sender: NSSwitch) {
+        var draft = settingsDraft ?? ControlPanelSettingsDraft(settings: settings)
+        draft.historyPanelEnabled = sender.state == .on
+        settingsDraft = draft
+        refreshSettingsWindow()
+    }
+
     private func menuBarVisibilityRow(_ draft: ControlPanelSettingsDraft) -> NSView {
         let toggle = NSSwitch()
         toggle.target = self
@@ -28413,8 +28588,9 @@ private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFi
         toggle.state = draft.showInMenuBar ? .on : .off
         toggle.isEnabled = serviceOperation == nil
         toggle.setAccessibilityLabel(t("Иконка в меню-баре", "Menu bar icon"))
-        toggle.toolTip = t("Нажатие открывает историю, правый клик — меню.",
-            "Click to open history; right-click for the menu.")
+        toggle.toolTip = draft.historyPanelEnabled
+            ? t("Нажатие открывает историю, правый клик — меню.", "Click for history. Right-click for the menu.")
+            : t("Нажатие открывает настройки, правый клик — меню.", "Click for Settings. Right-click for the menu.")
         return SettingsWorkspaceView.row(t("Иконка в строке меню", "Menu bar icon"), control: toggle,
             symbol: "menubar.rectangle", color: .systemBlue)
     }
@@ -29615,6 +29791,7 @@ private final class AppInterfaceController: NSObject, NSWindowDelegate, NSTextFi
         settings.recordingHUDBackgroundStyle = draft.backgroundStyle
         settings.recordingHUDSize = draft.hudSize
         settings.showInMenuBar = draft.showInMenuBar
+        settings.historyPanelEnabled = draft.historyPanelEnabled
         settings.usageStatisticsEnabled = draft.usageStatisticsEnabled
         settings.agentEnabled = true
         _ = settings.refreshFromDisk()

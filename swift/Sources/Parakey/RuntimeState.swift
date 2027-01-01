@@ -19,6 +19,7 @@ struct AgentRuntimeState: Codable, Sendable {
     var modelDownloadBytesPerSecond: Double?
     var modelDownloadEstimatedSecondsRemaining: Double?
     var modelDownloadProgressUpdatedAt: TimeInterval?
+    var activeSpeechModel: String? = nil
     var isPreparing: Bool? = nil
 
     var isPreparingRuntime: Bool { isPreparing ?? (status == "starting") }

@@ -16,6 +16,13 @@ trap cleanup EXIT
 
 identity="${SUPERDICTATE_SIGN_IDENTITY:-}"
 release_identity=0
+# Use an existing local signing store only when it matches the installed app.
+local_store="${SUPERDICTATE_LOCAL_SIGNING_STORE:-}"
+if [[ -n "$local_store" ]]; then
+    identity="$(cat "$local_store/identity.sha1")"
+    [[ "$identity" =~ ^[a-fA-F0-9]{40}$ ]]
+    codesign --verify --deep --strict "-R=certificate leaf = H\"$identity\"" "$APP_PATH"
+fi
 if [[ -z "$identity" && -d "$APP_PATH" ]] && \
     codesign --verify --strict "-R=certificate leaf = H\"$(cat "$ROOT_DIR/release-signing.sha1")\"" "$APP_PATH" 2>/dev/null; then
     release_identity=1
@@ -36,7 +43,10 @@ if [[ -z "$identity" && "$release_identity" == "0" ]]; then
     exit 1
 fi
 
-if [[ "$release_identity" == "1" ]]; then
+if [[ -n "$local_store" ]]; then
+    SIGN_IDENTITY=- "$ROOT_DIR/scripts/build-app.sh" "$STAGED_APP"
+    SUPERDICTATE_SIGNING_STORE="$local_store" bash "$ROOT_DIR/scripts/release-signing.sh" sign "$STAGED_APP" "$ROOT_DIR/entitlements.plist"
+elif [[ "$release_identity" == "1" ]]; then
     SUPERDICTATE_RELEASE_BUILD=1 "$ROOT_DIR/scripts/build-app.sh" "$STAGED_APP"
 else
     SIGN_IDENTITY="$identity" "$ROOT_DIR/scripts/build-app.sh" "$STAGED_APP"
